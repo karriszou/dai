@@ -1,5 +1,0 @@
-[1]
-[editor]
-C-A press
-S-B hold
-C :hello world
