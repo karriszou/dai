@@ -1,0 +1,454 @@
+File_Visit_Info :: Visit.File_Visit_Info;
+
+// Whether something exists at `path`: a file or a directory. `false` for an empty path, a path with a NUL byte, or text that is not valid UTF-8.
+//
+// ```jai,only(windows)
+// #import "Extensions/Environment";
+// #import "File";
+// base := environment_variable("TMPDIR");
+// if base == "" base = environment_variable("TEMP");
+// if base == "" base = "/tmp";
+// path := tprint("%/jai-doc-exists.txt", base);
+// defer file_delete(path);
+// assert(!file_exists(path));
+// assert(write_entire_file(path, "x"));
+// assert(file_exists(path));
+// ```
+file_exists :: (file_path: string) -> bool {
+    _, success := is_directory(file_path);
+    return success;
+}
+
+// Whether `path` is a directory, as `(is_directory, success)`. A path that cannot be examined (missing, no permission, or not valid
+// UTF-8) gives `(false, false)`, so `success` tells a file from nothing at all.
+is_directory :: (path: string) -> bool, success: bool {
+    name := Text.to_utf16(path);
+    if !name return false, false;
+
+    defer free(name);
+    attributes := W.GetFileAttributesW(name);
+    if attributes == W.INVALID_FILE_ATTRIBUTES return false, false;
+
+    return (attributes & W.FILE_ATTRIBUTE_DIRECTORY) != 0, true;
+}
+
+// When the file was last written, how many bytes it holds, and whether it exists: `(modtime, size, file_exists)`.
+// For a missing file or an invalid path it returns `APOLLO_TIME_INVALID`, `0` and `false`. The time has the file system's
+// resolution (100 ns ticks); compare two with `compare_apollo_times`.
+file_modtime_and_size :: (file_path: string) -> (modtime: Apollo_Time, size: s64, success: bool) {
+    name := Text.to_utf16(file_path);
+    if !name return APOLLO_TIME_INVALID, 0, false;
+
+    defer free(name);
+    data: ABI.Attribute_Data;
+    if ABI.get_attributes(name, 0, *data) == 0 return APOLLO_TIME_INVALID, 0, false;
+
+    size := ((cast(u64) data.size_high) << 32) | cast(u64) data.size_low;
+    if size > 0x7fffffffffffffff return APOLLO_TIME_INVALID, 0, false;
+
+    return filetime_to_apollo(data.written), cast(s64) size, true;
+}
+
+// When the file was last written, and whether it exists; the same as `file_modtime_and_size` without the size.
+//
+// ```jai,only(windows)
+// #import "Extensions/Environment";
+// #import "File";
+// base := environment_variable("TMPDIR");
+// if base == "" base = environment_variable("TEMP");
+// if base == "" base = "/tmp";
+// path := tprint("%/jai-doc-file-modtime.txt", base);
+// defer file_delete(path);
+// assert(write_entire_file(path, "x"));
+// time, found := file_modtime(path);
+// assert(found && compare_apollo_times(time, APOLLO_TIME_INVALID) != 0);
+// ```
+file_modtime :: (file_path: string) -> (modtime: Apollo_Time, success: bool) {
+    time, _, success := file_modtime_and_size(file_path);
+    return time, success;
+}
+
+// Fills in `modification_time` and `size` of `info` from `info.full_name` when the time is still `APOLLO_TIME_INVALID`.
+// Returns whether the details are known: `false`, with `had_error` set, when they cannot be read. A record that already has
+// a time is left alone and the answer is `!had_error`. `visit_files` fills these in itself on this target.
+//
+// ```jai,only(windows)
+// #import "Extensions/Environment";
+// #import "File";
+// base := environment_variable("TMPDIR");
+// if base == "" base = environment_variable("TEMP");
+// if base == "" base = "/tmp";
+// path := tprint("%/jai-doc-add-modtime.txt", base);
+// defer file_delete(path);
+// assert(write_entire_file(path, "four"));
+// info := File_Visit_Info.{ full_name = path, modification_time = APOLLO_TIME_INVALID };
+// assert(add_modtime_and_size_if_missing(*info));
+// assert(info.size == 4);
+// ```
+add_modtime_and_size_if_missing :: inline (info: *File_Visit_Info) -> bool {
+    if info.modification_time.low != APOLLO_TIME_INVALID.low || info.modification_time.high != APOLLO_TIME_INVALID.high return !info.had_error;
+
+    time, size, success := file_modtime_and_size(info.full_name);
+
+    info.modification_time = time;
+    info.size = size;
+    info.had_error = !success;
+
+    return success;
+}
+
+// Copies the file `source` to `dest`, replacing `dest` if it exists. Returns whether it worked.
+//
+// The system's copy is used, so the attributes of the file come along with the content. It fails when `source` is missing or
+// is a directory, when the parent folder of `dest` is missing, or when `dest` is read-only. A failure is logged through
+// `context.logger` when `silent` is `false`.
+copy_file :: (source: string, dest: string, silent := true) -> bool {
+    from := Text.to_utf16(source);
+    if !from return false;
+
+    defer free(from);
+    to := Text.to_utf16(dest);
+    if !to return false;
+
+    defer free(to);
+    success := W.CopyFileW(from, to, 0) != 0;
+    if !success && !silent context.logger("CopyFileW failed\n", context.logger_data, Log_Info.{ common_flags = .ERROR });
+
+    return success;
+}
+
+// Moves `old_filename` to `new_filename`, replacing a file already there. Returns whether it worked.
+// It is a replacing move, so a reader sees the old file or the new one. To change a file safely, write the new content
+// to a second file in the same folder and move it over the old one.
+atomic_file_replace_or_just_rename_if_destination_file_does_not_exist :: (old_filename: string, new_filename: string) -> bool {
+    from := Text.to_utf16(old_filename);
+    if !from return false;
+
+    defer free(from);
+    to := Text.to_utf16(new_filename);
+    if !to return false;
+
+    defer free(to);
+
+    return ABI.replace_rename(from, to, 1) != 0;
+}
+
+// Calls `proc` with `user_data` for each entry of the directory `dir_name`, and returns `true` if every entry could be examined.
+// With `recursive` the walk goes into sub-directories too.
+//
+// - The order is the file system's and is not sorted. `.` and `..` are skipped.
+// - `visit_files`, `visit_directories` and `visit_symlinks` pick what `proc` hears about. Symbolic links and junctions count as
+//   links whatever they point at.
+// - A directory is entered whether or not it is reported. `proc` can stop that by setting `info.descend_into_directory` to
+//   `false`, which needs `visit_directories` so that `proc` sees the directory.
+// - `follow_directory_symlinks` decides whether links to directories are entered. A directory that is already being walked
+//   further up is not entered again, so link cycles end.
+// - `info` and its strings are valid only during the call. `full_name` joins with `/`.
+//
+// A missing or unreadable `dir_name` returns `false` without calling `proc`. An entry whose details cannot be read is reported
+// with `had_error` set and makes the result `false`, but the walk goes on.
+visit_files :: (dir_name: string, recursive: bool, user_data: $T, proc: (info: *File_Visit_Info, user_data: T), visit_files := true, visit_directories := false, visit_symlinks := true, follow_directory_symlinks := true) -> bool {
+    ancestors: [..] ABI.File_Identity;
+    defer array_free(ancestors);
+    options := Visit_Options.{ visit_files, visit_directories, visit_symlinks, follow_directory_symlinks };
+    return walk_directory(dir_name, recursive, user_data, proc, options, *ancestors);
+}
+
+// The files below the folder `path`, as full paths: `path` joined with each name with `/`. Directories are not listed.
+// With `recursive` it also lists the files of every sub-folder. `follow_directory_symlinks` is as in `visit_files`.
+//
+// The order is the file system's. The array and every string in it are new allocations from `context.allocator`: free each
+// string and then the array. A missing folder or a read error is logged, and the files found before it are still returned.
+file_list :: (path: string, recursive := false, follow_directory_symlinks := true) -> [] string {
+    result: [..] string;
+    collector :: (info: *File_Visit_Info, result: *[..] string) {
+        if !info.is_directory && !info.had_error array_add(result, copy_string(info.full_name));
+    }
+
+    success := visit_files(path, recursive, *result, collector, follow_directory_symlinks = follow_directory_symlinks);
+
+    if !success context.logger("file_list encountered a filesystem error\n", context.logger_data, Log_Info.{ common_flags = .ERROR });
+
+    return result;
+}
+
+// Copies the folder `source` and everything in it to `dest`, including empty sub-folders. Returns whether it all worked.
+//
+// `dest` and any missing parents are created; an existing `dest` is merged into, and files with the same names are replaced.
+// It refuses (`false`, nothing copied) when `dest` is `source` or inside it, since that would never end. A failure
+// part-way leaves what was copied so far.
+copy_directory :: (source: string, dest: string) -> bool {
+    source_id, valid := directory_identity(source);
+    if !valid || dest.count == 0 return false;
+
+    destination, resolved := absolute_path(dest);
+    if !resolved return false;
+
+    defer free(destination);
+    ancestor := destination;
+    while ancestor.count > 0 {
+        if file_exists(ancestor) {
+            identity, ok := directory_identity(ancestor);
+            if !ok || same_identity(source_id, identity) return false;
+        }
+
+        parent := parent_path(ancestor);
+        if parent.count >= ancestor.count break;
+
+        ancestor = parent;
+    }
+
+    ancestors: [..] ABI.File_Identity;
+
+    defer array_free(ancestors);
+
+    return copy_tree(source, destination, *ancestors);
+}
+
+// How many leading words of `path` exist: `(fully_exists, how_much_exists)`. It checks `a`, then `a/b`, then `a/b/c` and so on, and
+// stops at the first that is missing. The count is `0` when even the first is missing and the number of words when all of them exist.
+// An empty path is `(true, 0)`.
+how_much_of_path_exists_on_the_local_filesystem :: (path: Paths.Path) -> (fully_exists: bool, how_much_exists: s32) {
+    found: s32;
+
+    for i: 1..path.words.count {
+        prefix := Paths.path_to_string(path, i);
+        exists := file_exists(prefix);
+
+        free(prefix);
+        if !exists return false, found;
+
+        found = cast(s32) i;
+    }
+
+    return true, found;
+}
+
+#scope_file
+#import "Basic";
+
+FILETIME_TICKS_PER_SECOND :: 10000000;
+FILETIME_EPOCH_TO_UNIX_SECONDS :: 11644473600;
+NANOSECONDS_PER_FILETIME_TICK :: 100;
+
+W :: #import "internal/bindings/windows-api";
+Text :: #import "internal/files/windows-text";
+Visit :: #import "internal/files/visit-info";
+ABI :: #import "internal/files/windows-abi";
+S :: #import "String";
+Paths :: #import "internal/files/paths";
+
+Visit_Options :: struct {
+    files: bool;
+    directories: bool;
+    symlinks: bool;
+    follow: bool;
+}
+
+same_identity :: (a: ABI.File_Identity, b: ABI.File_Identity) -> bool {
+    if a.volume != b.volume return false;
+    for i: 0..15 if a.id[i] != b.id[i] return false;
+    return true;
+}
+
+directory_identity :: (path: string) -> ABI.File_Identity, bool {
+    directory, exists := is_directory(path);
+    if !directory || !exists return .{}, false;
+
+    name := Text.to_utf16(path);
+    if !name return .{}, false;
+
+    defer free(name);
+    handle := W.CreateFileW(name, 0, W.FILE_SHARE_READ | W.FILE_SHARE_WRITE | W.FILE_SHARE_DELETE, flags_and_attributes = W.FILE_FLAG_BACKUP_SEMANTICS);
+    if handle == W.INVALID_HANDLE_VALUE return .{}, false;
+
+    identity: ABI.File_Identity;
+    success := W.GetFileInformationByHandleEx(handle, W.FileIdInfo, *identity, size_of(ABI.File_Identity)) != 0;
+
+    if W.CloseHandle(handle) == 0 success = false;
+
+    return identity, success;
+}
+
+walk_directory :: (path: string, recursive: bool, user_data: $T, proc: (info: *File_Visit_Info, user_data: T), options: Visit_Options, ancestors: *[..] ABI.File_Identity) -> bool {
+    identity, valid := directory_identity(path);
+    if !valid return false;
+    for ancestor: ancestors.* if same_identity(identity, ancestor) return true;
+
+    array_add(ancestors, identity);
+    defer ancestors.count -= 1;
+    pattern := S.path_join(path, "*");
+
+    defer free(pattern);
+    name := Text.to_utf16(pattern);
+    if !name return false;
+
+    defer free(name);
+    entry: W.WIN32_FIND_DATAW;
+    handle := W.FindFirstFileW(name, *entry);
+
+    if handle == W.INVALID_HANDLE_VALUE return W.GetLastError() == cast(W.OS_Error_Code) W.ERROR_FILE_NOT_FOUND;
+
+    success := true;
+
+    while true {
+        short, converted := Text.from_utf16(entry.cFileName.data);
+        if !converted success = false;
+        else {
+            defer free(short);
+
+            if short != "." && short != ".." {
+                full := S.path_join(path, short, separator = #char "/");
+
+                defer free(full);
+                info: File_Visit_Info;
+                info.short_name = short;
+                info.full_name = full;
+                info.modification_time = filetime_to_apollo(entry.ftLastWriteTime);
+                size := ((cast(u64) entry.nFileSizeHigh) << 32) | cast(u64) entry.nFileSizeLow;
+                if size > 0x7fffffffffffffff {
+                    info.had_error = true;
+                    success = false;
+                } else info.size = cast(s64) size;
+
+                info.is_directory = (entry.dwFileAttributes & W.FILE_ATTRIBUTE_DIRECTORY) != 0;
+                // Reparse points also include non-link facilities; recognize link/junction tags.
+                info.is_symlink = entry.dwReserved0 == 0xa000000c || entry.dwReserved0 == 0xa0000003;
+                can_descend := recursive && info.is_directory && (!info.is_symlink || options.follow);
+
+                info.descend_into_directory = can_descend;
+                selected := ifx info.is_symlink then options.symlinks else ifx info.is_directory then options.directories else options.files;
+                if selected proc(*info, user_data);
+
+                if can_descend && info.descend_into_directory && !info.had_error {
+                    if !walk_directory(full, true, user_data, proc, options, ancestors) success = false;
+                }
+            }
+        }
+
+        if W.FindNextFileW(handle, *entry) == 0 {
+            if W.GetLastError() != cast(W.OS_Error_Code) 18 success = false;
+            break;
+        }
+    }
+
+    if W.FindClose(handle) == 0 success = false;
+
+    return success;
+}
+
+absolute_path :: (path: string) -> string, bool {
+    name := Text.to_utf16(path);
+    if !name return "", false;
+
+    defer free(name);
+    capacity: u32 = 256;
+
+    while true {
+        buffer := cast(*u16) alloc(cast(s64) capacity * 2);
+        if !buffer return "", false;
+
+        count := W.GetFullPathNameW(name, capacity, buffer, null);
+        if count == 0 {
+            free(buffer);
+            return "", false;
+        }
+
+        if count < capacity {
+            result, ok := Text.from_utf16(buffer, cast(s32) count);
+            free(buffer);
+            return result, ok;
+        }
+
+        free(buffer);
+        if count > 0x7fffffff return "", false;
+
+        capacity = count;
+    }
+
+    return "", false;
+}
+
+parent_path :: (path: string) -> string {
+    trimmed := path;
+    while trimmed.count > 0 && S.is_any(trimmed[trimmed.count - 1], "/\\") {
+        if trimmed.count == 3 && trimmed[1] == #char ":" break;
+        trimmed.count -= 1;
+    }
+
+    return S.path_strip_filename(trimmed);
+}
+
+make_directory :: (path: string) -> bool {
+    directory, exists := is_directory(path);
+    if exists return directory;
+
+    parent := parent_path(path);
+    if parent.count > 0 && parent.count < path.count {
+        if !make_directory(parent) return false;
+    }
+
+    name := Text.to_utf16(path);
+    if !name return false;
+
+    defer free(name);
+    if W.CreateDirectoryW(name, null) != 0 return true;
+
+    directory, exists = is_directory(path);
+
+    return exists && directory;
+}
+
+Copy_State :: struct {
+    destination: string;
+    ancestors: *[..] ABI.File_Identity;
+    success := true;
+}
+
+copy_tree :: (source: string, dest: string, ancestors: *[..] ABI.File_Identity) -> bool {
+    identity, valid := directory_identity(source);
+    if !valid return false;
+    for ancestor: ancestors.* if same_identity(identity, ancestor) return false;
+
+    array_add(ancestors, identity);
+    defer ancestors.count -= 1;
+    if !make_directory(dest) return false;
+
+    state := Copy_State.{ destination = dest, ancestors = ancestors };
+    copier :: (info: *File_Visit_Info, state: *Copy_State) {
+        if !state.success return;
+
+        if info.had_error {
+            state.success = false;
+            return;
+        }
+
+        destination := S.path_join(state.destination, info.short_name);
+
+        defer free(destination);
+        if info.is_directory state.success = copy_tree(info.full_name, destination, state.ancestors);
+        else state.success = copy_file(info.full_name, destination);
+    }
+
+    visited := visit_files(source, false, *state, copier, visit_directories = true);
+
+    return visited && state.success;
+}
+
+filetime_to_apollo :: (time: W.FILETIME) -> Apollo_Time #no_aoc {
+    // jailint: allow(union_read): both members are views of the same 64-bit tick count.
+    ticks := ((cast(u64) time.dwHighDateTime) << 32) | cast(u64) time.dwLowDateTime;
+    seconds := seconds_to_apollo(cast(s64) (ticks / FILETIME_TICKS_PER_SECOND) - FILETIME_EPOCH_TO_UNIX_SECONDS);
+    fraction := nanoseconds_to_apollo(cast(s64) (ticks % FILETIME_TICKS_PER_SECOND) * NANOSECONDS_PER_FILETIME_TICK);
+    low := seconds.low + fraction.low;
+    high := seconds.high + fraction.high;
+
+    if low < seconds.low high += 1;
+
+    epoch_low := low + APOLLO_TIME_FOR_JAN_1_1970.low;
+
+    high += APOLLO_TIME_FOR_JAN_1_1970.high;
+    if epoch_low < low high += 1;
+
+    return .{ epoch_low, high };
+}

@@ -1,0 +1,71 @@
+
+*.d
+*.slo
+*.lo
+*.o
+*.obj
+*.gch
+*.pch
+*.ilk
+*.pdb
+*.so
+*.dylib
+*.dll
+*.so.*
+*.mod
+*.smod
+*.lai
+*.la
+*.a
+*.lib
+*.exe
+*.out
+*.app
+
+# vendor/llvm
+!/vendor/llvm/build
+/vendor/llvm/build/*
+!/vendor/llvm/build/**
+!/vendor/llvm/bin
+/vendor/llvm/bin/*
+!/vendor/llvm/bin/**
+!/vendor/llvm/lib
+/vendor/llvm/lib/*
+!/vendor/llvm/lib/**
+
+build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+install_manifest.txt
+compile_commands.json
+*.tmp
+*.log
+*.bak
+*.swp
+vcpkg_installed/
+*.dwo
+Testing/
+.cache/
+
+# Local tooling state
+/local_modules/
+
+# Local notes and handoff documents
+DAI_HANDOFF.md
+Jai-wiki.txt
+
+# Reference corpora and external projects
+/repos/
+/book/
+/jacket/
+/pass/
+
+# Compiler executables shipped with the repository
+!/build/lld-link.exe
+!/build/LLVM-C.dll
+!/build/dai.exe
+
+# Prebuilt native libraries and link-time libraries shipped with the repository
+!/libs/**

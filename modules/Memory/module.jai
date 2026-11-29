@@ -1,0 +1,158 @@
+// Byte-copying helpers. `copy` is the one to use.
+
+#module_parameters(
+    // Adds `copy_0` and the other competing implementations, for comparing speeds.
+    with_candidates := false,
+    // Adds the unrolled fixed-size copies, such as `copy_128`.
+    with_unwraps := false
+);
+
+// Copies `count` bytes from `source` to `destination`. The two ranges may overlap.
+//
+// ```jai
+// data := u8.[1, 2, 3, 4, 5];
+// copy(data.data + 1, data.data, 4); // shift right by one
+// assert(data[1] == 1 && data[4] == 4);
+// ```
+copy :: Impl.move_bytes;
+
+#if with_candidates {
+    copy_0 :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_10_sse_128 :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_11_sse_256 :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_12_sse_512 :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_13_sse_1024 :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_1_u64 :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_20_avx_256 :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_2_u64_128 :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_3_u64_256 :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_4_u64_256_asm :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_5_asm_rep :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_6_asm_rep_bytes :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    has_avx: enum {
+        UNDETERMINED :: -1;
+        NO;
+        YES;
+    } = .UNDETERMINED;
+}
+
+#if with_unwraps {
+    #if CPU == .X64 {
+        avx_copy_256 :: inline (destination: *void, source: *void) {
+            Impl.move_bytes(destination, source, 32);
+        }
+    }
+
+    copy_128 :: inline (destination: *void, source: *void) {
+        Impl.move_bytes(destination, source, 16);
+    }
+
+    copy_256 :: inline (destination: *void, source: *void) {
+        Impl.move_bytes(destination, source, 32);
+    }
+
+    copy_256_expand_array :: (destination: *void, source: *void) #expand {
+        Impl.move_bytes(destination, source, 32);
+    }
+
+    copy_256_expand_assign :: (destination: *void, source: *void) #expand {
+        Impl.move_bytes(destination, source, 32);
+    }
+
+    copy_256_expand_index :: (destination: *void, source: *void) #expand {
+        Impl.move_bytes(destination, source, 32);
+    }
+
+    copy_256_inline_array :: inline (destination: *void, source: *void) {
+        Impl.move_bytes(destination, source, 32);
+    }
+
+    copy_256_inline_assign :: inline (destination: *void, source: *void) {
+        Impl.move_bytes(destination, source, 32);
+    }
+
+    copy_256_inline_index :: inline (destination: *void, source: *void) {
+        Impl.move_bytes(destination, source, 32);
+    }
+
+    copy_u64_unwrap :: (destination: *void, source: *void, count: s64, $call: type_of(copy_256)) {
+        offset: s64;
+        while offset + 32 <= count {
+            call(cast(*u8) destination + offset, cast(*u8) source + offset);
+            offset += 32;
+        }
+
+        Impl.move_bytes(cast(*u8) destination + offset, cast(*u8) source + offset, count - offset);
+    }
+
+    copy_u64_unwrap_nocall_array :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_u64_unwrap_nocall_asm :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_u64_unwrap_nocall_assign :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    copy_u64_unwrap_nocall_index :: (destination: *void, source: *void, count: s64) {
+        Impl.move_bytes(destination, source, count);
+    }
+
+    sse_copy_1024 :: inline (destination: *void, source: *void) {
+        Impl.move_bytes(destination, source, 128);
+    }
+
+    sse_copy_128 :: inline (destination: *void, source: *void) {
+        Impl.move_bytes(destination, source, 16);
+    }
+
+    sse_copy_256 :: inline (destination: *void, source: *void) {
+        Impl.move_bytes(destination, source, 32);
+    }
+
+    sse_copy_512 :: inline (destination: *void, source: *void) {
+        Impl.move_bytes(destination, source, 64);
+    }
+}
+
+#scope_file
+Impl :: #import "internal/memory";

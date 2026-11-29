@@ -1,0 +1,1424 @@
+﻿#pragma once
+
+#include "diagnostics.h"
+#include "lexer.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace dai {
+
+struct Type;
+struct Expr;
+struct StructDecl;
+struct EnumDecl;
+struct ProcDecl;
+struct VarDecl;
+struct StructFieldDecl;
+struct CodeFragment;
+struct Stmt;
+
+// ---------------------------------------------------------------------------
+// Type expressions (syntax, resolved by Sema)
+// ---------------------------------------------------------------------------
+
+struct TypeExpr {
+    enum class Kind { Named, Pointer, Array, Slice, DynArray, Proc, Variadic, Run };
+
+    Kind kind = Kind::Named;
+    SourceLoc loc;
+    std::string name;
+    // "#run Type_Producing_Call(...)" in type position: the type is computed at
+    // compile time ("lanes: [N] #run lane_bits(T)").
+    std::shared_ptr<Expr> runExpr;
+    // "T/Sparse_Array": the interface a polymorphic parameter must satisfy.
+    std::string interfaceName;
+    // "$T/.[A, B]": an explicit list of types the parameter may take.
+    std::vector<std::string> allowedTypeNames;
+    int64_t arraySize = 0;
+    std::string arraySizeName;
+    // "[N * N] T" / "[size_of(T)] T": a compile-time integer expression.
+    std::shared_ptr<Expr> arraySizeExpr;
+    std::unique_ptr<TypeExpr> elem;
+    std::vector<std::unique_ptr<TypeExpr>> procParams;
+    // Default values of a procedure type, aligned with "procParams"; a null
+    // entry means that parameter has no default ("(x: int = 0)").
+    std::vector<std::shared_ptr<Expr>> procParamDefaults;
+    std::vector<std::unique_ptr<TypeExpr>> procReturns;
+    // "(s32, *u8) -> s32 #c_call": the type describes a C function pointer.
+    bool procCCall = false;
+    // Arguments of a polymorphic type use, e.g. "Vec(float, 3)". Type
+    // arguments are stored as TypeOfExpr nodes; value arguments are ordinary
+    // expressions.
+    std::vector<std::shared_ptr<Expr>> args;
+    // "Variant()" was written with parentheses: a polymorphic struct is
+    // instantiated even though the argument list is empty ("Variant" alone
+    // inside an instance names the active instance instead).
+    bool explicitArgs = false;
+    // "Variant(s64, string).Which": a type nested in a polymorphic instance.
+    std::string memberName;
+    Type* resolved = nullptr;
+    Type* binding = nullptr; // set for a bound polymorphic parameter
+    // "#this" in type position: the type of the enclosing struct (or of the
+    // enclosing polymorphic instantiation).
+    bool isThisType = false;
+    // "#Context" in type position: the compiler's context struct, whatever a
+    // module may have aliased the name "Context" to.
+    bool isContextType = false;
+};
+
+using TypeExprPtr = std::unique_ptr<TypeExpr>;
+
+// ---------------------------------------------------------------------------
+// Declarations
+// ---------------------------------------------------------------------------
+
+struct Param {
+    std::string name;
+    TypeExprPtr typeExpr;
+    Expr* defaultValue = nullptr; // owned by proc's defaultExprs
+    Type* type = nullptr;
+    bool isVariadic = false;
+    bool isUsing = false;
+    // "$x: T" (T not Type) is a compile-time value parameter: the procedure is
+    // expanded at the call site with the argument substituted for "x".
+    bool isCompileTime = false;
+    // "$$x: T" takes the argument by reference: writes to "x" inside the body
+    // reach the caller's variable.
+    bool isModify = false;
+    // "using x: S" on a struct parameter passes the struct by reference, as in
+    // Jai: the callee sees the caller's storage, so a "*T" into the struct
+    // ("cast(*T) bytes.data") stays valid after the call.
+    bool isUsingByRef = false;
+    // "using,only(fields) x: S" / "using,except(fields) x: S": which fields the
+    // parameter brings into scope (Code_Using.Filter_Type: 1 ONLY, 2 EXCEPT).
+    int usingFilterType = 0;
+    std::shared_ptr<Expr> usingFilterExpr;
+    // "#discard x: T" marks a parameter the body ignores on purpose: unlike an
+    // ordinary unused parameter, the argument is not evaluated at the call.
+    bool isDiscard = false;
+};
+
+struct StructFieldDecl {
+    std::string name;
+    TypeExprPtr typeExpr;
+    std::shared_ptr<Expr> defaultValue;
+    int explicitAlign = 0;
+    // "#align N" with a constant expression ("#align payload_align"), folded
+    // into explicitAlign during layout.
+    std::shared_ptr<Expr> alignExpr;
+    bool isUsing = false;
+    // "using #as x: Base;" (an "is a" relationship, unlike plain "using").
+    bool isAsUsing = false;
+    Type* type = nullptr;
+    int64_t offset = 0;
+    // "#place other;": the following fields overlap the field 'other'.
+    std::string placeTarget;
+    // "@Note" annotations attached to the field.
+    std::vector<std::string> notes;
+};
+
+// A default-value assignment generated by a container "#insert #run":
+// "field = value;" or "field[index] = value;". Also holds plain assignments
+// written directly in a struct body ("base.type = Some_Type;").
+// One template parameter of an instantiated struct, as seen by reflection:
+// either the declared parameter (with its default, if any) or the value this
+// instantiation supplies.
+struct StructParamInfo {
+    std::string name;
+    Type* type = nullptr;      // parameter type: "Type", "s64", "string", ...
+    bool isType = false;       // value is a type
+    bool hasValue = false;     // false for a declared parameter without default
+    Type* typeValue = nullptr;
+    int64_t intValue = 0;
+    std::string stringValue;
+    std::vector<Type*> typeArray;
+    std::vector<std::string> stringArray;
+};
+
+struct StructFieldAssignment {
+    std::string field;
+    std::shared_ptr<Expr> index; // null when the whole field is assigned
+    std::shared_ptr<Expr> value;
+    Type* type = nullptr; // resolved element (or field) type
+    // Member names after the first one, for "base.type = ..." statements.
+    std::vector<std::string> pathNames;
+    // Field index path from the struct to the assigned field, resolved by Sema.
+    std::vector<int> path;
+};
+
+// "proc :: #bake_constants printer(T = #this);" declares a procedure member of
+// the enclosing struct, specialized once per struct (or per instantiation).
+struct BakedMemberProc {
+    std::string name;   // member name ("proc")
+    std::string target; // template procedure ("printer")
+    SourceLoc loc;
+    struct Spec {
+        std::string param; // without the leading '$'
+        bool isThis = false;
+        bool isInt = false;
+        int64_t intValue = 0;
+        bool isBool = false;
+        bool boolValue = false;
+        TypeExprPtr typeExpr;
+    };
+    std::vector<Spec> specs;
+};
+
+struct StructDecl {
+    std::string name;
+    // Inside a "#scope_export" region the name enters the application scope
+    // shared by every module; otherwise it is module/file scoped.
+    bool isExported = false;
+    // "#scope_file": the declaration is visible only inside its own file.
+    bool isFileScoped = false;
+    // "#scope_module": the declaration is visible only inside its module.
+    bool isModuleScoped = false;
+    // Declared inside a procedure body. All files share one global scope, so
+    // this lets a procedure-local type shadow a top-level one of the same name.
+    bool isLocal = false;
+    // The procedure whose body declares this local type. Two overloads may both
+    // declare a local type under the same name ("Block"), so lookups inside an
+    // instantiation go through ProcDecl::localTypes instead of the file scope.
+    ProcDecl* localOwner = nullptr;
+    // Template name for an instantiation ("Table" for "Table(string, int)").
+    std::string polyTemplateName;
+    SourceLoc loc;
+    // The file that declares this struct; types resolve to same-file
+    // declarations first so a module's own names win inside its own code.
+    std::string file;
+    // Polymorphic struct template, e.g. "Vec :: struct($T: Type, $N: s64)".
+    // Templates are never laid out; each use site instantiates a concrete
+    // struct that is appended to Program::syntheticStructs.
+    bool isPolyTemplate = false;
+    std::vector<Param> params;
+    std::vector<std::shared_ptr<Expr>> paramDefaults;
+    // "@Note" annotations attached to the struct itself.
+    std::vector<std::string> notes;
+    // "struct (...) #modify { ... }": compile-time statements that may adjust
+    // the template's parameters and validate the instantiation.
+    std::shared_ptr<Stmt> modifyBody;
+    std::shared_ptr<Expr> modifyExpr;
+    // "struct { #insert -> string { ... } }": compile-time text turned into
+    // additional members of every instantiation.
+    std::shared_ptr<Stmt> insertBody;
+    // "struct { #insert #run proc(args); }": a compile-time call producing
+    // default-value assignments for the struct ("items[0] = 1;").
+    std::shared_ptr<Expr> insertExpr;
+    std::vector<StructFieldAssignment> insertAssignments;
+    bool isUnion = false;
+    bool isSoa = false;      // declared as "struct SOA"
+    // Synthetic layout type for "[N]SomeSoaStruct": one array per field.
+    bool isSoaArray = false;
+    Type* soaElement = nullptr;
+    int64_t soaCount = 0;
+    bool isResolved = false;
+    // A type declared inside another struct's body is scoped to that struct.
+    bool isNested = false;
+    // An unnamed "union { ... }" / "struct { ... }" member; it is laid out by
+    // its owner's field pass so the owner's constants are visible ("[payload_size] u8").
+    bool isAnonymousNested = false;
+    StructDecl* nestedParent = nullptr;
+    // For an instantiation, the template it was cloned from.
+    StructDecl* polySource = nullptr;
+    std::vector<StructFieldDecl> fields;
+    // Bindings of an instantiated polymorphic struct ("Channel(int, 20)"),
+    // used to infer template parameters of procedures taking "*Channel($T, $n)".
+    std::unordered_map<std::string, Type*> polyTypeBindings;
+    std::unordered_map<std::string, int64_t> polyIntBindings;
+    // Compile-time value parameters that are not integers (e.g. strings).
+    std::unordered_map<std::string, std::string> polyStringBindings;
+    // Compile-time array parameters ("fields: [] string", "types: []Type")
+    // bound at the use site; visible as members of the instantiation.
+    std::unordered_map<std::string, std::vector<std::string>> polyStringArrays;
+    std::unordered_map<std::string, std::vector<Type*>> polyTypeArrays;
+    // Procedure (or other value) parameters bound at the use site, e.g.
+    // "SomeTrait(#this, ex_get, ex_set)"; visible as members.
+    std::unordered_map<std::string, std::shared_ptr<Expr>> polyValueBindings;
+    // Reflection of the template parameters: their declared defaults and the
+    // values this instantiation supplies.
+    std::vector<StructParamInfo> declaredParams;
+    std::vector<StructParamInfo> specifiedParams;
+    Type* type = nullptr;
+    int64_t size = 0;
+    int64_t align = 1;
+    // "#no_padding": members are laid out back to back without alignment
+    // padding, and the struct itself is byte aligned.
+    bool noPadding = false;
+    // Constants declared in the struct body: "MAX :: (1 << 28) - 1;",
+    // reachable as "Struct.MAX".
+    std::vector<std::pair<std::string, std::shared_ptr<Expr>>> constants;
+    // Struct-body "#if <template parameter>" guards, deferred to each
+    // polymorphic instance. These run parallel to "fields" / "constants"; a
+    // null entry means the member is unconditional.
+    std::vector<std::shared_ptr<Expr>> fieldConditions;
+    std::vector<std::shared_ptr<Expr>> constantConditions;
+    // A nested struct declared inside a guarded struct-body branch.
+    std::shared_ptr<Expr> bodyCondition;
+    // Types declared in the struct body (see "isNested") as laid out for this
+    // polymorphic instance, keyed by their unqualified name.
+    std::unordered_map<std::string, Type*> nestedTypes;
+    // Member procedures instantiated for this polymorphic instance; their
+    // parameter types see this instance's template bindings.
+    std::vector<ProcDecl*> memberProcs;
+    bool memberProcsChecked = false;
+    // Procedures baked into the struct body ("proc :: #bake_constants p(T=#this);"),
+    // plus the instances created for this struct.
+    std::vector<BakedMemberProc> bakedProcs;
+    std::unordered_map<std::string, ProcDecl*> bakedProcInstances;
+};
+
+struct EnumMember {
+    std::string name;
+    int64_t value = 0;
+    bool hasValue = false;
+    // Non-literal initializer such as "MINIMAL :: NONE;" or "X :: SOME_CONST".
+    // Resolved by Sema after constants are known.
+    std::shared_ptr<Expr> valueExpr;
+};
+
+struct EnumDecl {
+    std::string name;
+    bool isExported = false;
+    // "#scope_file": the declaration is visible only inside its own file.
+    bool isFileScoped = false;
+    // "#scope_module": the declaration is visible only inside its module.
+    bool isModuleScoped = false;
+    // "using Name :: enum ...": the members are visible unqualified.
+    bool isUsing = false;
+    bool isResolved = false;
+    SourceLoc loc;
+    // Source file that declared this enum, for cross-module diagnostics.
+    std::string file;
+    TypeExprPtr underlyingExpr;
+    Type* type = nullptr;
+    Type* underlyingType = nullptr;
+    bool isFlags = false;
+    // "#specified" marks an enum whose values are explicitly listed.
+    bool isSpecified = false;
+    std::vector<EnumMember> members;
+    // "#insert expr;" in the body: a compile-time string with more members.
+    // Each entry remembers how many members preceded it.
+    std::vector<std::pair<size_t, std::shared_ptr<Expr>>> inserts;
+    bool insertsResolved = false;
+    // A nested enum declared inside a guarded struct-body branch.
+    std::shared_ptr<Expr> bodyCondition;
+};
+
+struct TypeAliasDecl {
+    std::string name;
+    bool isExported = false;
+    // "#scope_file": the declaration is visible only inside its own file.
+    bool isFileScoped = false;
+    // "#scope_module": the declaration is visible only inside its module.
+    bool isModuleScoped = false;
+    // "Name :: #type,isa T;" / "#type,distinct T": a distinct type, not a
+    // plain alias. The bits mirror Type_Info_Variant_Flags (DISTINCT 1, ISA 2).
+    int variantFlags = 0;
+    SourceLoc loc;
+    // Source file that declared this alias, for cross-module diagnostics.
+    std::string file;
+    TypeExprPtr expr;
+    Type* type = nullptr;
+};
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+// The concrete node type of an Expr/Stmt. The compile-time interpreter
+// dispatches on this instead of RTTI: every node class overrides nodeKind(),
+// so a checked downcast is a compare against a small enum value instead of a
+// run-time hierarchy walk. All node classes derive directly from Expr/Stmt.
+enum class NodeKind : uint16_t {
+    Expr,
+    IntLitExpr, FloatLitExpr, StringLitExpr, BoolLitExpr, NullLitExpr,
+    UninitExpr, ExistsExpr, MultiAssignExpr, TypeOfExpr, AnonProcExpr,
+    ImportAliasExpr, IdentExpr, UnaryExpr, BinaryExpr, AssignExpr, CallExpr,
+    IndexExpr, SliceExpr, MemberExpr, ProcedureOfCallExpr, StructLitExpr,
+    ArrayLitExpr, CastExpr, EnumValueExpr, RunExpr, DataRefExpr, IfxExpr,
+    SizeOfExpr, TypeInfoExpr, FieldNameExpr, CallerCodeExpr, CodeExpr,
+    InsertExpr, BlockExpr, TupleExpr,
+    Stmt,
+    BlockStmt, ExprStmt, AssertStmt, DeclStmt, IfStmt, WhileStmt, ForStmt,
+    ReturnStmt, BreakStmt, ContinueStmt, IfCaseStmt, DeferStmt,
+    PushContextStmt, RemoveStmt, UsingStmt, ProcDeclStmt, CodeStmt,
+    InsertStmt, InsertRunStmt, ForExpansionStmt, ForFieldsStmt, AsmStmt,
+    BytesStmt,
+};
+
+struct Expr {
+    SourceLoc loc;
+    Type* type = nullptr;
+    virtual ~Expr() = default;
+    virtual NodeKind nodeKind() const { return NodeKind::Expr; }
+};
+
+using ExprPtr = std::unique_ptr<Expr>;
+
+// "name :: #bake_arguments(target, $T = int, $N = 4);" compiles a specialized
+// instance of a polymorphic procedure at declaration time.
+struct BakedArgSpec {
+    std::string param; // without the leading '$'
+    bool isInt = false;
+    int64_t intValue = 0;
+    bool isBool = false;
+    bool boolValue = false;
+    // ".MEMBER" or "Enum.MEMBER": the value is that enum member's integer.
+    std::string enumName;
+    TypeExprPtr typeExpr;
+};
+
+struct IntLitExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::IntLitExpr; }
+    static constexpr NodeKind staticKind = NodeKind::IntLitExpr;
+    int64_t value = 0;
+    // A hexadecimal literal may also be the raw bit pattern of a float.
+    bool isHex = false;
+    // A decimal literal above INT64_MAX is typed u64 unless context says
+    // otherwise.
+    bool isUnsigned = false;
+};
+
+struct FloatLitExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::FloatLitExpr; }
+    static constexpr NodeKind staticKind = NodeKind::FloatLitExpr;
+    double value = 0.0;
+    // "0h7FFF_FFFF" spells the bit pattern of the target float type.
+    bool isBits = false;
+    uint64_t bits = 0;
+};
+
+struct StringLitExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::StringLitExpr; }
+    static constexpr NodeKind staticKind = NodeKind::StringLitExpr;
+    std::string value;
+    // "#library "..."' paths are relative to the declaring file's directory.
+    bool libraryPath = false;
+    // "#system_library" names resolve through the OS loader, so they must not
+    // be turned into paths relative to the declaring module.
+    bool systemLibrary = false;
+    // "#library,no_dll" must be linked into a real executable: its symbols are
+    // not available from a DLL at run time.
+    bool noDll = false;
+    // "#library,link_always" joins every link of the program, even when no
+    // "#foreign" procedure names it.
+    bool linkAlways = false;
+};
+
+struct BoolLitExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::BoolLitExpr; }
+    static constexpr NodeKind staticKind = NodeKind::BoolLitExpr;
+    bool value = false;
+    // "#compile_time": false in the generated program, true when the same
+    // expression runs inside the compile-time interpreter.
+    bool compileTimeDirective = false;
+};
+
+struct NullLitExpr : Expr {
+NodeKind nodeKind() const override { return NodeKind::NullLitExpr; }
+static constexpr NodeKind staticKind = NodeKind::NullLitExpr;
+};
+
+// "x : int = ---;" leaves the variable without a defined default value. Dai
+// zero-initializes it instead of leaving it uninitialized.
+struct UninitExpr : Expr {
+NodeKind nodeKind() const override { return NodeKind::UninitExpr; }
+static constexpr NodeKind staticKind = NodeKind::UninitExpr;
+};
+
+// "#exists(NAME)": a compile-time check for whether NAME is declared.
+struct ExistsExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::ExistsExpr; }
+    static constexpr NodeKind staticKind = NodeKind::ExistsExpr;
+    std::string name; // dotted form ("Type.member", "module.symbol")
+    bool value = false;    // filled in by Sema
+    bool resolved = false;
+};
+
+// "a, b = b, a;"
+struct MultiAssignExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::MultiAssignExpr; }
+    static constexpr NodeKind staticKind = NodeKind::MultiAssignExpr;
+    std::vector<ExprPtr> targets;
+    std::vector<ExprPtr> values;
+    // "=" for a plain multi-assignment, "+=" etc. for "a, b += 1;".
+    Tok op = Tok::Eq;
+};
+
+// "type_of(x)" / "type_of([4]int)": a compile-time Type value.
+struct TypeOfExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::TypeOfExpr; }
+    static constexpr NodeKind staticKind = NodeKind::TypeOfExpr;
+    ExprPtr target;
+    TypeExprPtr typeTarget;
+    Type* resolvedType = nullptr;
+    std::string typeNameText;
+};
+
+// "() { ... }" or "(x: int) -> int { ... }" used as a value.
+struct AnonProcExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::AnonProcExpr; }
+    static constexpr NodeKind staticKind = NodeKind::AnonProcExpr;
+    std::unique_ptr<ProcDecl> proc;
+    ProcDecl* resolved = nullptr; // set by Sema after the proc is adopted
+};
+
+// "Debug :: #import "Debug";" binds a module to a name.
+struct ImportAliasExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::ImportAliasExpr; }
+    static constexpr NodeKind staticKind = NodeKind::ImportAliasExpr;
+    std::string module;
+};
+
+
+struct IdentExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::IdentExpr; }
+    static constexpr NodeKind staticKind = NodeKind::IdentExpr;
+    std::string name;
+    // True for "`name": the name refers to the macro caller's scope, so
+    // hygienic macro expansion must not rename it.
+    bool callerScope = false;
+    VarDecl* var = nullptr;
+    // Cloned from a macro call argument: the name was resolved at the call
+    // site, so checking the expansion again must not look it up in the macro
+    // body's own file scope (a same-named module global would win).
+    bool keepBinding = false;
+    ProcDecl* proc = nullptr;
+    int64_t enumValue = 0;
+    bool isEnumValue = false;
+    bool isType = false;
+    bool isConstant = false;
+    bool constantIsFloat = false;
+    bool constantIsString = false;
+    int64_t constantInt = 0;
+    double constantFloat = 0.0;
+    std::string constantString;
+    Type* typeValue = nullptr;
+    std::string typeNameText; // for "isType": the printable type name
+    // Resolved through "using": the identifier names a field of usingBase.
+    Expr* usingBase = nullptr;
+    bool usingPtr = false;
+    std::string usingMember;
+    std::vector<int> usingPath; // field indices, may traverse nested "using" fields
+    // "#bake_arguments proc($T = Some_Type, ...)" in expression position: this
+    // name stands for the specialized procedure value. Sema sets "proc".
+    bool isBakeArguments = false;
+    std::vector<BakedArgSpec> bakeSpecs;
+};
+
+struct UnaryExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::UnaryExpr; }
+    static constexpr NodeKind staticKind = NodeKind::UnaryExpr;
+    Tok op = Tok::End;
+    ExprPtr operand;
+    ProcDecl* opOverload = nullptr; // set by Sema for a user-defined operator
+    // "*Type" in value position: the expression is a null pointer of this type.
+    Type* pointerType = nullptr;
+    // "<<it" on a by-value loop variable yields the value itself.
+    bool valueDeref = false;
+};
+
+struct BinaryExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::BinaryExpr; }
+    static constexpr NodeKind staticKind = NodeKind::BinaryExpr;
+    Tok op = Tok::End;
+    ExprPtr lhs;
+    ExprPtr rhs;
+    ProcDecl* opOverload = nullptr; // set by Sema for user-defined operators
+    // The overload was found by swapping the operands ("#symmetric").
+    bool opSwap = false;
+};
+
+struct AssignExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::AssignExpr; }
+    static constexpr NodeKind staticKind = NodeKind::AssignExpr;
+    Tok op = Tok::Eq; // Eq or a compound assignment token
+    ExprPtr target;
+    ExprPtr value;
+    // Set when "a op= b" is handled by a user-defined operator overload.
+    ProcDecl* opOverload = nullptr;
+};
+
+struct CallExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::CallExpr; }
+    static constexpr NodeKind staticKind = NodeKind::CallExpr;
+    ExprPtr callee;
+    std::vector<ExprPtr> args;
+    std::vector<std::string> argNames; // empty entry means positional
+    // "arg.." spreads an array/slice into a variadic parameter.
+    std::vector<bool> argSpreads;
+    // "f(a, b,, ctx)": the trailing expression overrides the context and is
+    // not a positional argument.
+    ExprPtr context;
+    // "f(a, , c)" omits a slot: the parameter's default value is used.
+    std::vector<bool> argOmitted;
+    // Set by Sema for a call to a variadic procedure: the values (or a single
+    // spread value) packed into the trailing "..T" parameter.
+    bool hasVariadicPack = false;
+    std::unique_ptr<Expr> variadicPack;
+    ProcDecl* target = nullptr;
+    std::string builtin;
+    Type* allocationType = nullptr; // set by the "New" builtin
+    std::vector<Type*> resultTypes;
+    // A call to an "#expand" macro: the expanded AST is cached here.
+    bool isMacroCall = false;
+    std::shared_ptr<CodeFragment> macroCode;
+    // A value-returning "#expand" call: the inlined body replaces the call.
+    std::unique_ptr<Expr> inlineExpansion;
+    // Result of "bake(expr)", evaluated at compile time by Sema.
+    bool isBake = false;
+    bool bakeIsInt = true;
+    int64_t bakeInt = 0;
+    double bakeFloat = 0.0;
+    // Compile-time text result of a builtin such as "type_to_string".
+    std::string bakeString;
+    // "get_field(type_info(S), "name")" resolved to one struct field.
+    StructDecl* reflectStruct = nullptr;
+    int reflectField = -1;
+};
+
+struct IndexExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::IndexExpr; }
+    static constexpr NodeKind staticKind = NodeKind::IndexExpr;
+    ExprPtr base;
+    ExprPtr index;
+    bool isSoaIndex = false; // indexing an array-of-SOA: yields a temporary element
+    // User-defined "operator []" / "operator []=" on a struct type.
+    ProcDecl* overload = nullptr;
+    // The overload is "operator *[]": "a[i]" is the element behind the
+    // returned pointer, so taking its address yields that pointer.
+    bool pointerIndex = false;
+    bool isWrite = false;
+    // "type_info(T).members[i]": a field of the reflected struct.
+    StructDecl* reflectionMemberOf = nullptr;
+    int reflectionMemberIndex = -1;
+    // "member.notes[j]": a single note folded to a string constant.
+    bool isReflectionString = false;
+    std::string reflectionString;
+};
+
+// arr[start..end], with both bounds inclusive. Missing bounds default to the
+// start and the end of the base value.
+struct SliceExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::SliceExpr; }
+    static constexpr NodeKind staticKind = NodeKind::SliceExpr;
+    ExprPtr base;
+    ExprPtr start;
+    ExprPtr end;
+};
+
+struct MemberExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::MemberExpr; }
+    static constexpr NodeKind staticKind = NodeKind::MemberExpr;
+    ExprPtr base;
+    std::string name;
+    int fieldIndex = -1;
+    std::vector<int> fieldPath; // field indices through "using" fields
+    bool isCount = false;
+    bool isData = false;
+    // "dyn_array.allocated": Jai's name for the capacity field.
+    bool isAllocated = false;
+    // "dyn_array.allocator" on a dynamic array, which has no stored allocator.
+    bool isDynAllocator = false;
+    bool isEnumValue = false;
+    int64_t enumValue = 0;
+    // "type_info(T).name/size/..." folded to a compile-time constant.
+    bool isReflection = false;
+    // The reflected type was unknown when this was checked (a 'Type'
+    // parameter), so the value must be computed from the type argument when
+    // the expression is evaluated at compile time.
+    bool reflectionDynamic = false;
+    bool reflectionIsString = false;
+    std::string reflectionString;
+    int64_t reflectionInt = 0;
+    // Type reflected by "type_info(T).variant_of".
+    Type* reflectionType = nullptr;
+    // "type_info(T).members": the field list of the reflected struct.
+    StructDecl* reflectionMembers = nullptr;
+    // "type_info(T).members[i].notes": the notes of the reflected field.
+    bool isNotesList = false;
+    std::vector<std::string> notes;
+    // "u.fields" / "Tag.fields": a compile-time array parameter of a struct
+    // instantiation, replaced by an array literal.
+    std::shared_ptr<Expr> valueArray;
+    // "expr.type" used as a compile-time type value.
+    bool isType = false;
+    Type* typeValue = nullptr;
+    std::string typeNameText;
+    // "Module.proc" where "Module" is a module alias.
+    ProcDecl* moduleProc = nullptr;
+    VarDecl* moduleVar = nullptr;
+    // "Module.CONSTANT" folded to a compile-time value.
+    bool isConstant = false;
+    bool constantIsFloat = false;
+    bool constantIsString = false;
+    int64_t constantInt = 0;
+    double constantFloat = 0.0;
+    std::string constantString;
+};
+
+// "#procedure_of_call f(args)": the procedure a call site resolves to.
+struct ProcedureOfCallExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::ProcedureOfCallExpr; }
+    static constexpr NodeKind staticKind = NodeKind::ProcedureOfCallExpr;
+    ExprPtr call;
+    ProcDecl* target = nullptr;
+};
+
+struct FieldInit {
+    std::string name; // empty for positional
+    // "lensDistortionValues[0] = 1.0": array elements initialized by index.
+    std::vector<ExprPtr> indices;
+    ExprPtr value;
+    // Field indices when the name resolves through "using" fields, e.g. a
+    // member of an anonymous union inside the struct.
+    std::vector<int> fieldPath;
+};
+
+struct StructLitExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::StructLitExpr; }
+    static constexpr NodeKind staticKind = NodeKind::StructLitExpr;
+    std::string typeName; // empty for untyped ".{ ... }"
+    // "type_of(x).{ ... }": the literal takes its type from x.
+    ExprPtr typeOfExpr;
+    // Set when the literal names a (possibly polymorphic) type, e.g.
+    // "Node(int).{ ... }".
+    TypeExprPtr typeExpr;
+    Type* structType = nullptr;
+    std::vector<FieldInit> fields;
+    // "#caller_location": line/column are filled in from the call site when
+    // this literal is used as an omitted default argument.
+    bool callerLocation = false;
+};
+
+struct ArrayLitExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::ArrayLitExpr; }
+    static constexpr NodeKind staticKind = NodeKind::ArrayLitExpr;
+    std::string elemTypeName; // empty for an untyped ".[...]" literal
+    TypeExprPtr elemTypeExpr;
+    Type* elemType = nullptr;
+    std::vector<ExprPtr> elements;
+};
+
+struct CastExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::CastExpr; }
+    static constexpr NodeKind staticKind = NodeKind::CastExpr;
+    TypeExprPtr targetExpr;
+    Type* target = nullptr;
+    ExprPtr value;
+    bool isAutoCast = false;
+    // "cast(*Type_Info) SomeType": the operand is a compile-time type value,
+    // so the result only carries type information.
+    bool typeValueCast = false;
+    Type* typeValue = nullptr;
+    // "cast(*T) lvalue" takes the address of the value (used to view a runtime
+    // Type_Info descriptor through a more specific descriptor type).
+    bool addressOfCast = false;
+    // "cast,no_check(T) value" skips the cast-compatibility validation.
+    bool noCheck = false;
+    // "cast,force(T) value" reinterprets the bits; same-size scalars (a float
+    // of the same width viewed as its integer bits) round-trip through a slot.
+    bool force = false;
+};
+
+struct EnumValueExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::EnumValueExpr; }
+    static constexpr NodeKind staticKind = NodeKind::EnumValueExpr;
+    std::string enumName; // empty for ".MEMBER"
+    std::string member;
+};
+
+// "#run <expr>" evaluates its operand at compile time.  The block form
+// "#run -> Type { ... }" runs the statements and yields a value of Type.
+struct RunExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::RunExpr; }
+    static constexpr NodeKind staticKind = NodeKind::RunExpr;
+    ExprPtr expr;
+    TypeExprPtr resultType;        // set for the block form
+    std::vector<std::unique_ptr<Stmt>> body;  // statements of the block form
+    bool isBlock = false;
+    bool stallable = false;        // "#run,stallable" (accepted, no stall model)
+    // Synthetic procedure built and checked by Sema for the block form.
+    std::unique_ptr<ProcDecl> blockProc;
+};
+
+// A slice over a program data block registered at compile time
+// ("#run C.add_global_data(...)"): code generation emits "{ count, @block }".
+struct DataRefExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::DataRefExpr; }
+    static constexpr NodeKind staticKind = NodeKind::DataRefExpr;
+    int64_t block = -1;
+};
+
+struct IfxExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::IfxExpr; }
+    static constexpr NodeKind staticKind = NodeKind::IfxExpr;
+    ExprPtr cond;
+    ExprPtr thenExpr;
+    ExprPtr elseExpr;
+    // Non-owning: the implicit then-value of "ifx cond" (see Sema).
+    Expr* implicitThen = nullptr;
+};
+
+struct SizeOfExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::SizeOfExpr; }
+    static constexpr NodeKind staticKind = NodeKind::SizeOfExpr;
+    TypeExprPtr targetExpr;
+    Type* target = nullptr;
+    // "size_of(view.data[0])": the argument may be a value instead of a type.
+    ExprPtr value;
+    bool isAlign = false;
+};
+
+// "type_info(T)": a compile-time description of a type.
+struct TypeInfoExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::TypeInfoExpr; }
+    static constexpr NodeKind staticKind = NodeKind::TypeInfoExpr;
+    ExprPtr target;
+    Type* reflected = nullptr;
+    // "type_info(T)" where "T" is a runtime Type value: the value itself.
+    bool runtimeTypeValue = false;
+};
+
+struct FieldNameExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::FieldNameExpr; }
+    static constexpr NodeKind staticKind = NodeKind::FieldNameExpr;
+    ExprPtr base;
+};
+
+// "#caller_code": the call site of the procedure whose parameter uses this as
+// a default value, captured as a Code value.
+struct CallerCodeExpr : Expr {
+NodeKind nodeKind() const override { return NodeKind::CallerCodeExpr; }
+static constexpr NodeKind staticKind = NodeKind::CallerCodeExpr;
+};
+
+// "#code "..."" used in expression position: the string is parsed by Sema in
+// the scope where the expression appears. When used as a "Code" value, the
+// parsed fragment is stored in "fragment" instead.
+struct CodeExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::CodeExpr; }
+    static constexpr NodeKind staticKind = NodeKind::CodeExpr;
+    std::string source;
+    ExprPtr parsed; // filled in by Sema
+    std::shared_ptr<CodeFragment> fragment;
+};
+
+// "#insert expr" in expression position: the Code value must expand to a
+// single expression, which replaces the directive.
+struct InsertExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::InsertExpr; }
+    static constexpr NodeKind staticKind = NodeKind::InsertExpr;
+    ExprPtr code;
+    ExprPtr parsed; // filled in by Sema
+};
+
+// A value-returning "#expand" macro spliced into an expression: the
+// statements run in the scope of the call site, then "value" is the result.
+struct BlockExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::BlockExpr; }
+    static constexpr NodeKind staticKind = NodeKind::BlockExpr;
+    std::vector<std::unique_ptr<Stmt>> stmts;
+    ExprPtr value;
+};
+
+// Several values from one expression: the results of an "#expand" macro whose
+// trailing "return" has one value per declared result ("v, aux := rdtscp()").
+struct TupleExpr : Expr {
+    NodeKind nodeKind() const override { return NodeKind::TupleExpr; }
+    static constexpr NodeKind staticKind = NodeKind::TupleExpr;
+    std::vector<ExprPtr> values;
+};
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+struct Stmt {
+    SourceLoc loc;
+    virtual ~Stmt() = default;
+    virtual NodeKind nodeKind() const { return NodeKind::Stmt; }
+};
+
+using StmtPtr = std::unique_ptr<Stmt>;
+
+struct BlockStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::BlockStmt; }
+    static constexpr NodeKind staticKind = NodeKind::BlockStmt;
+    std::vector<StmtPtr> stmts;
+    // A statement sequence spliced into the enclosing scope keeps the
+    // variables it declares visible to the following statements.
+    bool scoped = true;
+    // Unrolled "for x: ti.members" iterations: one child block per member.
+    // Each child behaves like a loop body for "break"/"continue".
+    bool reflectionGroup = false;
+};
+
+struct ExprStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::ExprStmt; }
+    static constexpr NodeKind staticKind = NodeKind::ExprStmt;
+    ExprPtr expr;
+};
+
+// "#assert(cond)": a compile-time assertion inside a procedure body.
+struct AssertStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::AssertStmt; }
+    static constexpr NodeKind staticKind = NodeKind::AssertStmt;
+    ExprPtr condition;
+    ExprPtr message;
+};
+
+struct VarDecl {
+    std::string name;
+    // Declared as "`x": the variable lives in the macro caller's scope.
+    bool callerScope = false;
+    SourceLoc loc;
+    // Source file that declared this global/constant, for cross-module diagnostics.
+    std::string file;
+    TypeExprPtr typeExpr;
+    ExprPtr init;
+    bool isConst = false;
+    bool isGlobal = false;
+    Type* type = nullptr;
+    bool typeIsExplicit = false;
+    int explicitAlign = 0;
+    // A "using" struct parameter: the variable names the caller's storage.
+    bool isUsingByRef = false;
+    // Compile-time value of a "Code" typed variable.
+    std::shared_ptr<CodeFragment> codeFragment;
+    // Reflected type of a "Type_Info" typed variable.
+    Type* reflectedType = nullptr;
+    // Bound to one member of a struct by an unrolled "for x: ti.members" loop.
+    StructDecl* reflectedMemberOf = nullptr;
+    int reflectedMemberIndex = -1;
+    // Declared by a "for" loop; "<<" on it is a no-op.
+    bool isForVar = false;
+    // Declared by an "#asm" block ("movdqu.x a:, [p]" / "name: vec"): the
+    // variable names a machine register, not ordinary storage.
+    bool isAsmRegister = false;
+    // Declared by "#module_parameters"; may be overridden by an importer.
+    bool isModuleParam = false;
+    // "using name: Type;" promotes the struct's fields into the enclosing
+    // scope (a module-scope declarations follows Jai's field promotion).
+    bool isUsing = false;
+    // "name: Type #elsewhere Library": the storage lives in another library,
+    // so no definition is emitted for it.
+    bool isExtern = false;
+    std::string externSymbol;
+    // Inside a "#scope_export" region the name enters the application scope
+    // shared by every module; otherwise it is module/file scoped.
+    bool isExported = false;
+    // "#scope_file": the declaration is visible only inside its own file.
+    bool isFileScoped = false;
+    // "#scope_module": the declaration is visible only inside its module.
+    bool isModuleScoped = false;
+    // "a, b :: #run f();" declares one constant per result: index of this
+    // declaration's value in the initializer's multiple results (-1: single).
+    int tupleIndex = -1;
+};
+
+struct DeclStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::DeclStmt; }
+    static constexpr NodeKind staticKind = NodeKind::DeclStmt;
+    std::vector<std::unique_ptr<VarDecl>> vars;
+    std::vector<ExprPtr> initExprs;
+};
+
+struct IfStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::IfStmt; }
+    static constexpr NodeKind staticKind = NodeKind::IfStmt;
+    ExprPtr cond;
+    StmtPtr thenBranch;
+    StmtPtr elseBranch;
+    bool isCompileTime = false; // "#if"
+    bool compileTimeValue = false;
+};
+
+struct WhileStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::WhileStmt; }
+    static constexpr NodeKind staticKind = NodeKind::WhileStmt;
+    ExprPtr cond;
+    std::string condName; // "while cond := expr { ... }"
+    std::unique_ptr<VarDecl> condVar;
+    StmtPtr body;
+};
+
+struct ForStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::ForStmt; }
+    static constexpr NodeKind staticKind = NodeKind::ForStmt;
+    enum class Mode { Range, Array };
+
+    Mode mode = Mode::Range;
+    std::string varName;   // empty => "it"
+    std::string indexName; // empty => "it_index"
+    // "for :name ..." dispatches to a named for-expansion macro.
+    std::string macroName;
+    // Set for loops written inside an "#expand" macro body: those never
+    // dispatch to an implicit for_expansion macro.
+    bool fromMacroBody = false;
+    bool byPointer = false;
+    bool reverse = false;
+    // "for entry: table": iterate a Table's live entries ("it" is the value,
+    // "it_index" is the key).
+    bool tableIteration = false;
+    ExprPtr rangeStart;
+    ExprPtr rangeEnd; // inclusive
+    ExprPtr arrayExpr;
+    StmtPtr body;
+
+    // Filled in by Sema: synthetic loop variables.
+    std::unique_ptr<VarDecl> var;
+    std::unique_ptr<VarDecl> indexVar;
+};
+
+struct ReturnStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::ReturnStmt; }
+    static constexpr NodeKind staticKind = NodeKind::ReturnStmt;
+    // "`return ...": returns from the macro caller's procedure.
+    bool callerScope = false;
+    std::vector<ExprPtr> values;
+};
+
+struct BreakStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::BreakStmt; }
+    static constexpr NodeKind staticKind = NodeKind::BreakStmt;
+    std::string label; // "break outer;"
+};
+struct ContinueStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::ContinueStmt; }
+    static constexpr NodeKind staticKind = NodeKind::ContinueStmt;
+    std::string label; // "continue cond;"
+};
+
+// "if x == { case 0; ...; case 1, 2; ...; #through; case; ... }"
+struct CaseClause {
+    // "case 1, 2;" matches any listed value; empty values is the default case.
+    std::vector<ExprPtr> values;
+    std::vector<StmtPtr> body;
+    bool through = false;
+};
+
+struct IfCaseStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::IfCaseStmt; }
+    static constexpr NodeKind staticKind = NodeKind::IfCaseStmt;
+    ExprPtr subject;
+    std::vector<CaseClause> cases;
+};
+
+
+struct DeferStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::DeferStmt; }
+    static constexpr NodeKind staticKind = NodeKind::DeferStmt;
+    // "`defer" in a macro body: runs when the macro caller's scope ends, not when
+    // the expansion's own scope does.
+    bool callerScope = false;
+    StmtPtr body; // an ExprStmt or BlockStmt
+};
+
+// "push_context ctx.* { ... }": the enclosed statements run with "value" as the
+// program context; the previous context is restored when the block ends.
+// "push_context,defer_pop ctx;" has no block of its own.
+struct PushContextStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::PushContextStmt; }
+    static constexpr NodeKind staticKind = NodeKind::PushContextStmt;
+    ExprPtr value;
+    StmtPtr body;
+    bool deferPop = false;
+};
+
+// "remove it;" inside a for loop over a dynamic array.
+struct RemoveStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::RemoveStmt; }
+    static constexpr NodeKind staticKind = NodeKind::RemoveStmt;
+    ExprPtr value;
+};
+
+// "using expr;" brings the fields of a struct into scope.
+struct UsingStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::UsingStmt; }
+    static constexpr NodeKind staticKind = NodeKind::UsingStmt;
+    ExprPtr expr;
+    Type* structType = nullptr;
+    bool isPointer = false;
+    // "using,only(...) expr;": Code_Using.Filter_Type (1 ONLY, 2 EXCEPT) and
+    // the fields the filter names.
+    int filterType = 0;
+    ExprPtr filterExpr;
+};
+
+struct ProcDeclStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::ProcDeclStmt; }
+    static constexpr NodeKind staticKind = NodeKind::ProcDeclStmt;
+    ProcDecl* proc = nullptr;
+};
+
+// "#code "..."" used in statement position: the string is parsed by Sema into
+// the surrounding block.
+struct CodeStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::CodeStmt; }
+    static constexpr NodeKind staticKind = NodeKind::CodeStmt;
+    std::string source;
+    std::vector<StmtPtr> stmts; // filled in by Sema
+    bool parsed = false;
+};
+
+// "#insert expr;" splices the compile-time Code value into the block.
+struct InsertStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::InsertStmt; }
+    static constexpr NodeKind staticKind = NodeKind::InsertStmt;
+    ExprPtr code;
+    std::vector<StmtPtr> stmts; // filled in by Sema
+    // "#insert (name = code)": code fragments the inserted body can invoke by
+    // name, such as the "remove" a "for_expansion" macro provides.
+    std::vector<std::pair<std::string, ExprPtr>> bindings;
+    // Set when this statement is part of a macro-like expansion ("$template"
+    // parameters): the generated statements are spliced at the call site, so
+    // the enclosing procedure's parameters must be replaced there too.
+    std::vector<std::pair<std::string, ExprPtr>> macroSubstitutes;
+};
+
+// "#insert -> Type { ... }" runs its body at compile time and splices the
+// returned Code value (or string, which is parsed) into the block.
+struct InsertRunStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::InsertRunStmt; }
+    static constexpr NodeKind staticKind = NodeKind::InsertRunStmt;
+    TypeExprPtr resultType;
+    std::vector<StmtPtr> body;
+    // Set when this statement is part of a macro-like expansion ("$template"
+    // parameters): the generated statements are spliced at the call site, so
+    // the enclosing procedure's parameters must be replaced there too.
+    std::vector<std::pair<std::string, ExprPtr>> macroSubstitutes;
+};
+
+// "for_expansion i: 0..N { ... }" unrolls the body at compile time.
+struct ForExpansionStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::ForExpansionStmt; }
+    static constexpr NodeKind staticKind = NodeKind::ForExpansionStmt;
+    std::string varName;
+    std::string indexName;
+    bool reverse = false;
+    bool isRange = true;
+    ExprPtr rangeStart;
+    ExprPtr rangeEnd;
+    ExprPtr arrayExpr;
+    StmtPtr body;
+};
+
+// A compile-time Code value: a parsed block of statements.
+struct CodeFragment {
+    std::vector<StmtPtr> stmts;
+    // Source file the fragment was written in, reported through the reflection
+    // "enclosing_load" field of its nodes.
+    std::string file;
+};
+
+// "for_fields f: type_info(T) { ... }" unrolls the body once per struct field.
+struct ForFieldsStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::ForFieldsStmt; }
+    static constexpr NodeKind staticKind = NodeKind::ForFieldsStmt;
+    std::string varName;
+    ExprPtr infoExpr;
+    StmtPtr body;
+};
+
+// ---------------------------------------------------------------------------
+// Inline assembly ("#asm { ... }")
+// ---------------------------------------------------------------------------
+
+struct AsmOperand {
+    enum class Kind { Register, Immediate, Memory };
+
+    Kind kind = Kind::Register;
+    // Register or program variable name.
+    std::string name;
+    // Immediate literal.
+    int64_t intValue = 0;
+    double floatValue = 0.0;
+    bool isFloat = false;
+    // Memory operand "[base + index * scale + disp]".
+    std::string memBase;
+    std::string memIndex;
+    int64_t memScale = 1;
+    int64_t memDisp = 0;
+    // "name:" (or "name: type") in a destination position declares a register.
+    bool isDestDecl = false;
+    std::string declType;
+    // "name: type === value" binds the new register to a value or register.
+    bool hasBind = false;
+    std::string bindName;
+    bool bindIsImmediate = false;
+    int64_t bindInt = 0;
+
+    // Filled in by Sema.
+    VarDecl* var = nullptr;
+    Type* type = nullptr;
+    Type* bindType = nullptr;
+    VarDecl* memBaseVar = nullptr;
+    VarDecl* memIndexVar = nullptr;
+};
+
+struct AsmInstr {
+    enum class Kind { Instruction, Declare, Bind };
+
+    Kind kind = Kind::Instruction;
+    SourceLoc loc;
+    std::string mnemonic; // lower-case, without the size suffix
+    std::string suffix;   // "b", "w", "d", "q", "x", "y" or empty
+    std::vector<AsmOperand> operands;
+
+    // Declare: "name: type [=== value]".
+    std::string name;
+    std::string typeName;
+    // Filled in by Sema: the program variable that "name" refers to, if any.
+    VarDecl* var = nullptr;
+};
+
+struct AsmStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::AsmStmt; }
+    static constexpr NodeKind staticKind = NodeKind::AsmStmt;
+    std::vector<std::string> features; // "#asm AVX, AVX2"
+    std::vector<AsmInstr> instrs;
+};
+
+// "#bytes { 0x90, ... };": raw machine-code bytes emitted at this point.
+struct BytesStmt : Stmt {
+    NodeKind nodeKind() const override { return NodeKind::BytesStmt; }
+    static constexpr NodeKind staticKind = NodeKind::BytesStmt;
+    std::vector<uint8_t> bytes;
+};
+
+// ---------------------------------------------------------------------------
+// Procedures
+// ---------------------------------------------------------------------------
+
+struct ProcDecl {
+    std::string name;
+    bool isExported = false;
+    SourceLoc loc;
+    // Source file the procedure was written in. All files share one global
+    // scope, so this tells apart same-named declarations from different files.
+    std::string file;
+    bool isGlobal = true;
+    // "#scope_file": the declaration is visible only inside its own file.
+    bool isFileScoped = false;
+    // "#scope_module": the declaration is visible only inside its module.
+    bool isModuleScoped = false;
+    // Set once the procedure joined the global overload set (its signature was
+    // resolved); later passes skip it.
+    bool signatureDeclared = false;
+    // A procedure declared inside a struct body, called as "Type.proc(...)".
+    StructDecl* ownerStruct = nullptr;
+    // The struct body a procedure is lexically nested in ("invoke" declared
+    // inside a member procedure): its declarations are visible by plain name,
+    // but it is not a member procedure of that struct.
+    StructDecl* enclosingStruct = nullptr;
+    // For a member procedure cloned for one polymorphic instance, the instance
+    // that owns the clone (so other instances ignore it).
+    StructDecl* ownerInstance = nullptr;
+    bool isInline = false;
+    bool noInline = false;
+    bool isMacro = false;
+    // "#no_debug": the procedure does not appear in stack traces.
+    bool isNoDebug = false;
+    // An "#expand" procedure with no declared return type: its body is
+    // spliced into the caller instead of running as compile-time code.
+    bool isInlineMacro = false;
+    bool isMust = false;
+    bool isOperator = false;
+    Tok operatorOp = Tok::End;
+    // "#symmetric" procedures accept their two operands in either order.
+    bool isSymmetric = false;
+    bool isCompileTime = false; // top-level "#run" block
+    // A "#run" block the interpreter cannot evaluate; it is emitted and runs
+    // right after global initialization instead.
+    bool deferToRuntime = false;
+
+    // "#foreign "libc" = "puts"" declares an external C function.
+    bool isForeign = false;
+    // "#intrinsic" has no body; the compiler or a builtin module supplies it.
+    bool isIntrinsic = false;
+    // "P :: (a: int) -> int;" declares a procedure type, not a procedure.
+    bool isProcTypeAlias = false;
+    bool isCVarargs = false;
+    // "#c_call": C ABI (values returned directly, no out-pointer), so the
+    // procedure can be handed to C as a callback.
+    bool isCCall = false;
+    std::string foreignLibrary;
+    std::string foreignName;
+    // "#program_export" keeps the procedure's symbol name in the output.
+    bool isProgramExport = false;
+    std::string exportName; // empty: use the procedure's own name
+    // "program_entry :: () -> s32 #entry_point;": this declaration names the
+    // procedure the system entry point calls once the runtime is initialized.
+    bool isEntryPointDecl = false;
+
+    std::vector<Param> params;
+    std::vector<Param> returns;
+    std::vector<std::unique_ptr<Expr>> defaultExprs;
+    // Notes written before or after the declaration ("@selector(name:)").
+    std::vector<std::string> notes;
+
+    StmtPtr body;
+    ExprPtr exprBody;
+    // Compile-time predicate from "#modify (...)", evaluated per instantiation.
+    ExprPtr constraint;
+    // Names written with a backtick inside the body ("`x"): they refer to the
+    // macro caller's scope, so expansion must not rename local declarations
+    // that shadow them.
+    std::vector<std::string> callerNames;
+    // "#modify { ... }": a compile-time block that may rebind type parameters
+    // ("R = T;") and returns whether the instantiation is allowed.
+    StmtPtr modifyBody;
+
+    Type* procType = nullptr;
+    std::vector<std::unique_ptr<VarDecl>> paramVars;
+    std::vector<std::unique_ptr<VarDecl>> returnVars;
+
+    // Filled in by Sema.
+    bool hasBody = false;
+    bool isResolved = false;
+    // The body has been type-checked; checking it again would re-expand macros.
+    bool isChecked = false;
+    bool isPolyTemplate = false; // polymorphic template, never code generated
+    bool isPolyInstance = false; // specialized copy produced from a template
+
+    // Types declared in this procedure's body, keyed by their unqualified name.
+    // An instantiation clones the template's local types here, so same-named
+    // local types of two overloads do not collide.
+    std::unordered_map<std::string, Type*> localTypes;
+
+    // A member procedure declared inside a guarded struct-body branch; the
+    // guard is evaluated for each instantiation of the owning template.
+    std::shared_ptr<Expr> bodyCondition;
+
+    bool hasCompileTimeParams() const {
+        for (auto& p : params) {
+            if (p.isCompileTime) return true;
+        }
+        return false;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Program
+// ---------------------------------------------------------------------------
+
+// "name :: #bake_arguments(target, $T = int, $N = 4);" compiles a specialized
+// instance of a polymorphic procedure at declaration time.
+struct BakedArgsDecl {
+    std::string name;
+    SourceLoc loc;
+    std::string file;
+    std::string target;
+    std::vector<BakedArgSpec> specs;
+};
+
+struct ConditionalDecl;
+struct AssertDecl;
+
+struct Program {
+    std::string file;
+    std::vector<std::string> imports;
+    // "#import "Mod" (NAME := value);" values, applied when "Mod" is loaded.
+    struct ImportParam {
+        std::string module;
+        // The alias the parameter was written on ("D :: #import "Mod"(...)");
+        // empty for a plain "#import "Mod"(...)".
+        std::string alias;
+        std::string name;
+        ExprPtr value;
+        // The file that wrote the import; merged programs keep each module's
+        // own parameters apart from the importer's when names repeat.
+        std::string file;
+        // Where the parameter's name was written, for diagnostics.
+        SourceLoc loc;
+        // "#import "Mod" (module parameters) (program parameters)": the second
+        // list configures the module's program-wide instance, so it applies to
+        // every import of the module rather than making a separate instance.
+        bool programWide = false;
+    };
+    std::vector<ImportParam> importParams;
+    // Per module alias, the top-level names the module declares for that
+    // alias's parameter values. Two aliases can import one module with
+    // different parameters ("D :: #import "Deep_Copy"(DC_DEBUG = true)" and
+    // "Plain :: #import "Deep_Copy""); "#exists(Plain.indent)" consults this.
+    std::unordered_map<std::string, std::unordered_set<std::string>> moduleInstanceNames;
+    // "Alias :: #import "Module";" names. Members are resolved as if they
+    // were declared at the top level.
+    std::vector<std::string> moduleAliases;
+    // "Alias :: #import "path"" pairs as written, resolved by the loader.
+    std::unordered_map<std::string, std::string> moduleAliasPaths;
+    // Alias -> the imported module's directory, filled in by the loader so
+    // "Alias.Type" can pick that module's declaration over a same-named one.
+    std::unordered_map<std::string, std::string> moduleAliasModules;
+    // The same alias map, scoped to the file's directory, so two modules that
+    // both declare "T :: #import ..." do not shadow each other.
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>>
+        dirModuleAliasModules;
+    // "#import,dir "path"" imports: the imported module's files join the
+    // importing program's module scope, so a type declared there wins over a
+    // same-named type from an ordinary imported module.
+    std::vector<std::string> dirImports;
+    // Imported module entry file -> the importing file's directory. Filled in
+    // by the loader, applied as a file-scope override by Sema.
+    std::vector<std::pair<std::string, std::string>> dirImportScopes;
+    std::vector<std::unique_ptr<ProcDecl>> procs;
+    // Cloned local declarations referenced by macro-expanded / cloned code.
+    std::vector<std::unique_ptr<ProcDecl>> clonedProcs;
+    std::vector<std::unique_ptr<StructDecl>> structs;
+    // Structs synthesized by Sema (array-of-SOA layout types).
+    std::vector<std::unique_ptr<StructDecl>> syntheticStructs;
+    std::vector<std::unique_ptr<EnumDecl>> enums;
+    std::vector<std::unique_ptr<VarDecl>> globals;
+    std::vector<std::unique_ptr<VarDecl>> constants;
+    std::vector<TypeAliasDecl> aliases;
+    std::vector<BakedArgsDecl> bakedArgs;
+    // Top-level "#if" blocks; Sema merges the selected branch into this program.
+    std::vector<std::unique_ptr<ConditionalDecl>> conditionals;
+    // "#load "file"" directives. They are resolved by Sema once the surrounding
+    // top-level "#if" branches are known, so files in unselected branches are
+    // never parsed (platform-specific sources rely on this).
+    struct LoadDecl {
+        std::string path;
+        // The file that holds the "#load": a loaded file keeps its loader's
+        // scope (a module's "#load" stays inside that module).
+        std::string file;
+        SourceLoc loc;
+    };
+    std::vector<LoadDecl> loads;
+    // Top-level "#assert" directives, evaluated once constants are known.
+    std::vector<std::unique_ptr<AssertDecl>> asserts;
+    // Top-level "#insert #run ..." directives: the operand produces the source
+    // text of declarations to splice in ("Extensions/Byte_Search" generates its
+    // search procedures this way).
+    struct CodeInsert {
+        ExprPtr expr;
+        std::string file;
+        SourceLoc loc;
+    };
+    std::vector<CodeInsert> inserts;
+    // Members added to the runtime "Context" struct by "#add_context".
+    std::vector<StructFieldDecl> addedContextFields;
+};
+
+struct ConditionalDecl {
+    ExprPtr condition;
+    std::unique_ptr<Program> thenBody;
+    std::unique_ptr<Program> elseBody;
+    SourceLoc loc;
+};
+
+struct AssertDecl {
+    ExprPtr condition;
+    ExprPtr message;
+    SourceLoc loc;
+    std::string file;
+};
+
+} // namespace dai

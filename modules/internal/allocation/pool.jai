@@ -1,0 +1,373 @@
+POOL_BUCKET_SIZE_DEFAULT :: 65536;
+POOL_OVERSIZED_SIZE_DEFAULT :: 6554;
+STAMP :: 0xcc;
+HEADER_SIZE :: size_of(Memblock);
+
+// A bump allocator that hands out memory from large blocks and frees it all at once.
+//
+// Allocation is a pointer bump inside the current block (`memblock_size` bytes, 64 KiB by default); a request
+// that does not fit starts a new block. A request of `oversized_size` bytes or more (about 6.5 KB by default),
+// or one too large for a block, gets a block of its own. Individual allocations are never freed: freeing
+// through the allocator interface does nothing, and growing one copies it to fresh memory, leaving the old
+// space unused until the pool is reset. Memory is not zeroed, and each allocation is aligned to `alignment`
+// (8 by default, a power of two).
+//
+// `reset` gives every block back to the pool for reuse and frees the oversized ones; `release` also hands the
+// blocks back to the underlying allocator. A pool must be released, or it leaks; the memory debugger reports the
+// blocks of a pool that never was. Blocks come from `block_allocator`, which `set_allocators` fills in (or the
+// first `get`) with `context.allocator`.
+// With the module parameter `USE_UNMAPPING_ALLOCATOR` it is the Unmapping_Allocator, whose blocks are returned
+// to the OS on reset. A `Pool` must not be copied while it holds memory, and it is not thread safe.
+//
+// Set `overwrite_memory` to fill reset blocks with `0xcc`, which makes use after reset easier to spot, and
+// `logging_options` to log oversized allocations.
+//
+// ```jai
+// pool: Pool;
+// defer release(*pool);
+//
+// numbers := cast(*int) get(*pool, 10 * size_of(int));
+// for 0..9 numbers[it] = it;
+// assert(numbers[9] == 9);
+//
+// allocator := Allocator.{ pool_allocator_proc, *pool };
+// {
+//     push_allocator(allocator);
+//     text := copy_string("allocated from the pool"); // freed by reset, not by free
+//     assert(text.count == 23);
+// }
+//
+// reset(*pool); // everything above is gone
+// ```
+Pool :: struct {
+    memblock_size: s64 = POOL_BUCKET_SIZE_DEFAULT;
+    oversized_size: s64 = POOL_OVERSIZED_SIZE_DEFAULT;
+    alignment := 8;
+    current_memblock: *Memblock;
+    current_pos: *u8;
+    bytes_left: s64;
+    block_allocator: Allocator;
+    unused_memblocks: *Memblock;
+    used_memblocks: *Memblock;
+    first_used_memblock: *Memblock;
+    out_of_band_allocations: *Memblock;
+    overwrite_memory := false;
+    free_memblocks_on_reset := false;
+    logging_options: enum_flags u32 {
+        LOG_OVERSIZED_ALLOCATIONS :: 1;
+        LOG_OVERSIZED_ALLOCATIONS_AS_ERRORS :: 2;
+        LOG_OVERSIZED_ALLOCATIONS_STACK_TRACE :: 4;
+    }
+}
+
+// Chooses the allocator the pool takes its blocks from: `block_allocator` if given, else `context.allocator`.
+//
+// The first `get` calls it when nothing was chosen. Calling it again once an allocator is set logs an error and changes
+// nothing. With the module parameter `USE_UNMAPPING_ALLOCATOR` the default is the unmapping allocator and
+// `free_memblocks_on_reset` is turned on.
+//
+// ```jai
+// pool: Pool;
+// set_allocators(*pool);
+// defer release(*pool);
+// assert(get(*pool, 8) != null);
+// ```
+set_allocators :: (pool: *Pool, block_allocator: Allocator = .{}) {
+    if pool.block_allocator.proc {
+        context.logger("Pool allocator is already selected\n", context.logger_data, Log_Info.{ common_flags = .ERROR });
+        return;
+    }
+
+    pool.block_allocator = block_allocator;
+    if !pool.block_allocator.proc {
+        #if USE_UNMAPPING_ALLOCATOR {
+            pool.block_allocator = U.get_unmapping_allocator();
+            pool.free_memblocks_on_reset = true;
+        } else pool.block_allocator = context.allocator;
+    }
+}
+
+// Returns `nbytes` bytes aligned to the pool's alignment, or `null` when the underlying allocator fails or the size is too large to represent.
+//
+// The memory is uninitialized and stays valid until `reset` or `release`. A size of zero is fine. A non-power-of-two
+// alignment or a negative size fails an assert.
+//
+// ```jai
+// pool: Pool;
+// defer release(*pool);
+// a := cast(*int) get(*pool, size_of(int));
+// b := cast(*int) get(*pool, size_of(int));
+// a.* = 1;
+// b.* = 2;
+// assert(a.* == 1 && b.* == 2);
+// ```
+get :: (using pool: *Pool, nbytes: s64) -> *void {
+    assert(nbytes >= 0 && alignment > 0 && (alignment & (alignment - 1)) == 0);
+    // Include both public linked headers and the private backing-size word.
+    // An unrepresentable extent cannot be passed to a signed-size allocator.
+    if nbytes > 0x7fffffffffffffff - alignment - HEADER_SIZE - 8 return null;
+    if !block_allocator.proc set_allocators(pool);
+
+    if nbytes >= oversized_size || nbytes + alignment + HEADER_SIZE > memblock_size {
+        block := allocate_block(pool, nbytes + alignment + HEADER_SIZE);
+        if !block return null;
+
+        block.next = out_of_band_allocations;
+        out_of_band_allocations = block;
+
+        if logging_options != 0 {
+            flags := Log_Flags.NONE;
+            if (logging_options & .LOG_OVERSIZED_ALLOCATIONS_AS_ERRORS) != 0 flags = .ERROR;
+
+            context.logger("Pool oversized allocation\n", context.logger_data, Log_Info.{ common_flags = flags });
+
+            if (logging_options & .LOG_OVERSIZED_ALLOCATIONS_STACK_TRACE) != 0 {
+                node := context.stack_trace;
+                while node {
+                    if node.info write_strings("  ", node.info.name, "\n", to_standard_error = true);
+                    node = node.next;
+                }
+            }
+        }
+
+        return cast(*void) align_forward(cast(s64) block + HEADER_SIZE, alignment);
+    }
+
+    aligned := align_forward(cast(s64) current_pos, alignment);
+    skipped := aligned - cast(s64) current_pos;
+
+    if !current_memblock || skipped + nbytes > bytes_left {
+        block := unused_memblocks;
+        if block unused_memblocks = block.next;
+        else block = allocate_block(pool, memblock_size);
+        if !block return null;
+
+        block.next = used_memblocks;
+        used_memblocks = block;
+        if !first_used_memblock first_used_memblock = block;
+
+        current_memblock = block;
+        current_pos = cast(*u8) block + HEADER_SIZE;
+        bytes_left = memblock_size - HEADER_SIZE;
+        aligned = align_forward(cast(s64) current_pos, alignment);
+        skipped = aligned - cast(s64) current_pos;
+    }
+
+    result := cast(*u8) aligned;
+
+    bytes_left -= skipped + nbytes;
+    current_pos = result + nbytes;
+
+    return result;
+} @BorrowsElement(0,unknown,0)
+
+// Gives all memory back to the pool: oversized blocks are freed, ordinary blocks are kept for reuse (or freed too, with
+// `free_memblocks_on_reset`).
+//
+// Every pointer from `get` is invalid afterwards. With `overwrite_memory` the reused blocks are filled with `0xcc` first.
+// Safe to call on an empty pool.
+//
+// ```jai
+// pool: Pool;
+// defer release(*pool);
+// get(*pool, 100);
+// reset(*pool);
+// bytes, oversized := calculate_used_memory(pool);
+// assert(bytes == 0 && oversized == 0);
+// ```
+reset :: (using pool: *Pool) {
+    release_all_allocations(Allocator.{ pool_allocator_proc, pool });
+    block := out_of_band_allocations;
+    while block {
+        next := block.next;
+        free_block(pool, block);
+        block = next;
+    }
+
+    out_of_band_allocations = null;
+    block = used_memblocks;
+    while block {
+        next := block.next;
+
+        if overwrite_memory memset(cast(*u8) block + HEADER_SIZE, STAMP, memblock_size - HEADER_SIZE);
+
+        if free_memblocks_on_reset free_block(pool, block);
+        else {
+            block.next = unused_memblocks;
+            unused_memblocks = block;
+        }
+
+        block = next;
+    }
+
+    used_memblocks = null;
+    first_used_memblock = null;
+    current_memblock = null;
+    current_pos = null;
+    bytes_left = 0;
+} @ResetsElements
+
+// Resets the pool and frees all its blocks through `block_allocator`. The pool can be used again; it takes new blocks on the next `get`.
+//
+// ```jai
+// pool: Pool;
+// get(*pool, 100);
+// release(*pool);
+// ```
+release :: (using pool: *Pool) {
+    reset(pool);
+    block := unused_memblocks;
+    while block {
+        next := block.next;
+        free_block(pool, block);
+        block = next;
+    }
+
+    unused_memblocks = null;
+} @ResetsElements
+
+// How much the pool has handed out: the bytes used in ordinary blocks (including their headers and alignment padding) and the number of oversized blocks.
+//
+// ```jai
+// pool: Pool;
+// defer release(*pool);
+// get(*pool, 100);
+// bytes, oversized := calculate_used_memory(pool);
+// assert(bytes >= 100 && oversized == 0);
+// get(*pool, 100000);
+// bytes, oversized = calculate_used_memory(pool);
+// assert(oversized == 1);
+// ```
+calculate_used_memory :: (using pool: Pool) -> inband_size: s64, outband_count: s64 {
+    block := used_memblocks;
+    bytes: s64;
+
+    while block {
+        bytes += memblock_size;
+        block = block.next;
+    }
+
+    block = out_of_band_allocations;
+    count: s64;
+
+    while block {
+        count += 1;
+        block = block.next;
+    }
+
+    return bytes - bytes_left, count;
+}
+
+// The `Allocator_Proc` for a pool: use it as `Allocator.{ pool_allocator_proc, *pool }`.
+//
+// Allocate and resize take memory from the pool (a resize copies, and never reuses the old space); free does nothing;
+// shutdown calls `release`. `IS_THIS_YOURS` is answered for addresses inside any block the pool has handed out, ordinary
+// or oversized. Unsupported modes fail an assert.
+//
+// ```jai
+// pool: Pool;
+// set_allocators(*pool); // blocks come from the allocator in effect now
+// defer release(*pool);
+//
+// push_allocator(Allocator.{ pool_allocator_proc, *pool });
+// text := copy_string("in the pool");
+// assert(text == "in the pool");
+// ```
+pool_allocator_proc :: (mode: Allocator_Mode, requested_size: s64, old_size: s64, old_memory: *void, allocator_data: *void) -> *void {
+    if mode == .CAPS {
+        if old_memory {
+            (cast(*string) old_memory).* = "Pool";
+        }
+
+        return cast(*void) cast(u64) (Allocator_Caps.IS_THIS_YOURS | .HINT_I_AM_A_FAST_BUMP_ALLOCATOR);
+    }
+
+    pool := cast(*Pool) allocator_data;
+
+    assert(pool != null);
+    if mode == .ALLOCATE return get(pool, requested_size);
+
+    if mode == .RESIZE {
+        result := get(pool, requested_size);
+        if result && old_memory memcpy(result, old_memory, min(old_size, requested_size));
+        return result;
+    }
+
+    if mode == .FREE return null;
+
+    if mode == .STARTUP {
+        if !pool.block_allocator.proc set_allocators(pool);
+        return null;
+    }
+
+    if mode == .SHUTDOWN {
+        release(pool);
+        return null;
+    }
+
+    if mode == .IS_THIS_YOURS {
+        block := pool.used_memblocks;
+        while block {
+            address := cast(u64) old_memory;
+            if address >= cast(u64) block + HEADER_SIZE && address < cast(u64) block + cast(u64) pool.memblock_size return cast(*void) 1;
+            block = block.next;
+        }
+
+        // Oversized blocks record their full extent just before the block.
+        block = pool.out_of_band_allocations;
+        while block {
+            address := cast(u64) old_memory;
+            extent := cast(u64) (cast(*s64) (cast(*u8) block - 8)).*;
+            if address >= cast(u64) block + HEADER_SIZE && address < cast(u64) block + extent - 8 return cast(*void) 1;
+            block = block.next;
+        }
+
+        return null;
+    }
+
+    assert(false, "unsupported Pool allocator mode");
+
+    return null;
+}
+
+// A small demonstration of the lifecycle: set up, allocate, reset, release. It exists as a smoke test and is not part of the API.
+example_usage :: () {
+    pool: Pool;
+
+    set_allocators(*pool);
+    defer release(*pool);
+    data := get(*pool, 32);
+
+    assert(data != null);
+    memset(data, 0, 32);
+    reset(*pool);
+}
+
+#scope_file
+#import "Basic";
+Debug_Context :: #import "internal/basic-context";
+#if USE_UNMAPPING_ALLOCATOR U :: #import "Unmapping_Allocator";
+
+Memblock :: struct {
+    next: *Memblock;
+    data: void;
+}
+
+allocate_block :: (pool: *Pool, bytes: s64) -> *Memblock {
+    if bytes < 0 || bytes > 0x7fffffffffffffff - 8 return null;
+
+    raw := pool.block_allocator.proc(.ALLOCATE, bytes + 8, 0, null, pool.block_allocator.data);
+    if !raw return null;
+
+    (cast(*s64) raw).* = bytes + 8;
+    Debug_Context.allocator_acquired(pool.block_allocator, raw, bytes + 8);
+
+    return cast(*Memblock) (cast(*u8) raw + 8);
+}
+
+free_block :: (pool: *Pool, block: *Memblock) {
+    raw := cast(*u8) block - 8;
+    size := (cast(*s64) raw).*;
+    Debug_Context.allocator_released(pool.block_allocator, raw);
+    pool.block_allocator.proc(.FREE, 0, size, raw, pool.block_allocator.data);
+}

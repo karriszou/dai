@@ -1,0 +1,57 @@
+// Generated from protobuf by Extensions/Protobuf/Schema.
+#scope_module
+proto_b :: #import "Basic";
+proto_r :: #import "Extensions/Protobuf";
+proto_v :: #import "Extensions/Variant";
+proto_m :: #import "Extensions/Hash_Map";
+#scope_export
+Ping :: struct {
+id: u64;
+_unknown: [..] u8;
+proto_storage: *proto_r.Storage_Block; @json(skip)
+proto_size :: (v: *Ping, c: *[..] u32) -> s64 {
+slot := c.count;
+proto_b.array_add(c, 0);
+n: s64;
+n += proto_r.size_field(v.id, .UINT64, 8, c);
+n = proto_b.min(n + v._unknown.count, 2147483648);
+c.data[slot] = cast(u32) n;
+return n;
+}
+proto_encode :: (v: *Ping, w: *proto_r.Writer) {
+proto_r.encode_field(w, v.id, .UINT64, 8);
+proto_r.write_bytes(w, v._unknown);
+}
+proto_free :: proto_r.free_message;
+proto_release :: (v: *Ping) {
+proto_b.array_free(v._unknown);
+v.* = .{};
+}
+proto_equal :: (a: *Ping, b: *Ping) -> bool {
+return true
+&& proto_r.equal_field(a.id, b.id, .UINT64)
+&& proto_r.bytes_equal(a._unknown, b._unknown);
+}
+proto_merge :: (v: *Ping, r: *proto_r.Reader) -> bool {
+old_unknown := r.unknown;
+r.unknown = *v._unknown;
+defer r.unknown = old_unknown;
+while proto_r.remaining(r) > 0 {
+r.tag_start = r.pos;
+tag := proto_r.read_tag(r);
+if r.error.kind != .NONE return false;
+if tag & 7 == 4 return proto_r.end_group(r, tag);
+if tag == {
+case 8;
+if !proto_r.read_field(r, *v.id, .UINT64, tag & 7, "id") return false;
+continue;
+}
+if !proto_r.skip_unknown(r, tag) return false;
+}
+return true;
+}
+proto_has_required :: false;
+}
+proto_registry :: proto_r.Json_Type.[
+.{"Ping", proto_r.Json_Any(Ping).run},
+];
