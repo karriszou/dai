@@ -188,6 +188,38 @@ tls_config_free :: (config: *Tls_Config) {
     config.native = null;
 }
 
+// Takes the setup out of a config and leaves the config freed (as after `tls_config_free`), so the setup can outlive
+// the config while streams made from it are still open on other threads. Free it with `tls_detached_free` once the last
+// of them is closed. A pool that frees configs for several threads uses this.
+//
+// - config: the config to take the setup from.
+//
+// Returns the setup, or null for a config that was not set up.
+//
+// ```jai,no_run
+// config: Tls_Config;
+// tls_config_init(*config);
+// setup := tls_config_detach(*config);
+// assert(config.native == null);
+// tls_detached_free(setup);
+// ```
+tls_config_detach :: (config: *Tls_Config) -> *void {
+    native := config.native;
+
+    config.native = null;
+
+    return native;
+}
+
+// Frees a setup that `tls_config_detach` returned. Every stream made from it must be closed first. Null is fine.
+//
+// - setup: what `tls_config_detach` returned.
+tls_detached_free :: (setup: *void) {
+    if !setup return;
+
+    release_native(cast(*Tls_Native) setup);
+}
+
 // Which setup the config is in: every `tls_config_init` that succeeds gives a new number, and 0 means not set up.
 // A pool that keys connections by a config's address can add this to tell the config from a later one at the same address.
 //
@@ -238,7 +270,7 @@ parse_certificates :: (text: string, what: string) -> *void, Tls_Error {
 
     if !crt return null, make_error(.CONFIG, "out of memory");
 
-    status := jai_tls_crt_parse(crt, text.data, cast(u64) text.count);
+    status := jai_tls_crt_parse(crt, text.data, cast(Size) text.count);
 
     if status != 0 {
         jai_tls_crt_free(crt);
@@ -271,7 +303,7 @@ build_native :: (config: *Tls_Config, native: *Tls_Native) -> Tls_Error {
 
         if !native.own_key return make_error(.CONFIG, "out of memory");
 
-        status := jai_tls_pk_parse(native.own_key, config.private_key_pem.data, cast(u64) config.private_key_pem.count, config.private_key_password.data, cast(u64) config.private_key_password.count);
+        status := jai_tls_pk_parse(native.own_key, config.private_key_pem.data, cast(Size) config.private_key_pem.count, config.private_key_password.data, cast(Size) config.private_key_password.count);
 
         if status != 0 {
             error = make_error(.CONFIG, tprint("the private key: %", library_message(status)), status);
@@ -288,7 +320,7 @@ build_native :: (config: *Tls_Config, native: *Tls_Native) -> Tls_Error {
 
         if !native.crl return make_error(.CONFIG, "out of memory");
 
-        status := jai_tls_crl_parse(native.crl, config.crl_pem.data, cast(u64) config.crl_pem.count);
+        status := jai_tls_crl_parse(native.crl, config.crl_pem.data, cast(Size) config.crl_pem.count);
 
         if status != 0 return make_error(.CONFIG, tprint("the revocation lists could not be read: %", library_message(status)), status);
     }

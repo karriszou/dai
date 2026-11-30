@@ -23,6 +23,8 @@
 // RtlNtStatusToDosError. Helper threads (name lookups, the IoRing's event) wake a scheduler by
 // posting a packet with no OVERLAPPED and a key (`KEY_WAKE`, `KEY_RING`).
 
+#scope_module
+
 // What the Windows engine keeps. The fields exist everywhere so that `Engine` has one shape.
 Iocp_State :: struct {
     port: s64;
@@ -48,51 +50,59 @@ Iocp_State :: struct {
     // Completion packets dequeued per call.
     ENTRIES :: 64;
 
+    // Creates the completion port and, when `request` allows it, the IoRing for files.
     iocp_start :: (engine: *Engine, request: Backend) {
         state := New(Iocp_State);
 
         engine.iocp = state;
         engine.backend = .IOCP;
 
-        assert(win_sockets_start(), "Io: Winsock did not start");
+        wsa_data: Winsock.WSADATA;
+
+        assert(Winsock.WSAStartup(0x0202, *wsa_data) == 0, "Io: Winsock did not start");
         state.sockets_started = true;
 
-        state.port = win_create_port(-1, 0, 0, 1);
+        state.port = cast(s64) Win32.CreateIoCompletionPort(Win32.INVALID_HANDLE_VALUE, null, 0, 1);
         assert(state.port != 0, "Io: could not create a completion port");
 
         // AcceptEx and ConnectEx are not exported by name; the system hands out their addresses.
-        socket := win_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
+        socket := Winsock.WSASocketW(AF_INET, .STREAM, .TCP, null, 0, Winsock.WSA_FLAG_OVERLAPPED);
 
-        assert(socket != -1, "Io: could not create a socket");
+        assert(socket != Winsock.INVALID_SOCKET, "Io: could not create a socket");
 
-        state.accept_ex = win_extension(socket, guid_accept_ex());
-        state.connect_ex = win_extension(socket, guid_connect_ex());
-        win_close_socket(socket);
+        state.accept_ex = win_extension(socket, GUID_ACCEPT_EX);
+        state.connect_ex = win_extension(socket, GUID_CONNECT_EX);
+        Winsock.closesocket(socket);
 
         assert(state.accept_ex != null && state.connect_ex != null, "Io: Winsock has no AcceptEx/ConnectEx");
 
-        if request == .IO_URING || request == .EPOLL || request == .KQUEUE {
-            engine.fallback_reason = "JAI_IO_BACKEND names a backend Windows does not have";
-        }
+        if request == .IO_URING || request == .EPOLL || request == .KQUEUE refuse_backend(request, "Windows does not have it");
 
         // Files go through the IoRing unless completion ports were asked for or the ring is not there.
         if request != .IOCP {
             reason := ring_open(state);
 
-            if reason == "" engine.backend = .IORING;
-            else if engine.fallback_reason == "" engine.fallback_reason = reason;
+            if reason == "" {
+                engine.backend = .IORING;
+            } else if request == .IORING {
+                refuse_backend(request, reason);
+            } else {
+                // Nothing was asked for: completion ports for files too, with the reason on record.
+                engine.fallback_reason = reason;
+            }
         }
     }
 
+    // Closes the IoRing and the completion port and frees the engine state.
     iocp_stop :: (engine: *Engine) {
         state := engine.iocp;
         if !state return;
 
         ring_close(state);
 
-        win_close_handle(state.port);
+        Win32.CloseHandle(as_handle(state.port));
 
-        if state.sockets_started win_sockets_stop();
+        if state.sockets_started Winsock.WSACleanup();
 
         free(state);
         engine.iocp = null;
@@ -100,7 +110,7 @@ Iocp_State :: struct {
 
     // Wakes the scheduler that owns `port` from any thread.
     iocp_post :: (port: s64, key: u64) {
-        win_post_completion(port, 0, key, null);
+        PostQueuedCompletionStatus(as_handle(port), 0, key, null);
     }
 
     // Finishes `op` at once with the Win32 error `error` (negated into the result).
@@ -113,7 +123,7 @@ Iocp_State :: struct {
 
     // After an overlapped call: the packet will come if it succeeded or is pending.
     iocp_started :: (op: *Op, succeeded: bool, error: s64) -> bool {
-        if succeeded || error == ERROR_IO_PENDING return false;
+        if succeeded || error == Win32.ERROR_IO_PENDING return false;
 
         return iocp_fail(op, error);
     }
@@ -121,7 +131,7 @@ Iocp_State :: struct {
     // Starts `op`. True: it finished now (the result is set). False: its packet will arrive.
     iocp_submit :: (scheduler: *Scheduler, engine: *Engine, op: *Op) -> bool {
         state := engine.iocp;
-        handle := op.handle.fd;
+        socket := as_socket(op.handle.fd);
 
         op.overlapped = .{};
 
@@ -142,29 +152,29 @@ Iocp_State :: struct {
                 return iocp_connect(state, op);
 
             case .RECV;
-                buffer := Wsa_Buffer.{ cast(u32) min(op.length, MAX_TRANSFER), op.buffer };
+                buffer := Winsock.WSABUF.{ cast(u32) min(op.length, MAX_TRANSFER), cast(*u8) op.buffer };
                 flags: u32;
 
-                result := win_receive(handle, *buffer, 1, null, *flags, *op.overlapped, null);
+                result := Winsock.WSARecv(socket, *buffer, 1, null, *flags, *op.overlapped, null);
 
-                return iocp_started(op, result == 0, win_wsa_error());
+                return iocp_started(op, result == 0, wsa_error());
 
             case .WAIT_READABLE;
                 // A receive of no bytes completes when a real one would not wait: data, the end
                 // of the stream or an error.
-                buffer := Wsa_Buffer.{ 0, *op.address };
+                buffer := Winsock.WSABUF.{ 0, cast(*u8) *op.address };
                 flags: u32;
 
-                result := win_receive(handle, *buffer, 1, null, *flags, *op.overlapped, null);
+                result := Winsock.WSARecv(socket, *buffer, 1, null, *flags, *op.overlapped, null);
 
-                return iocp_started(op, result == 0, win_wsa_error());
+                return iocp_started(op, result == 0, wsa_error());
 
             case .SEND;
-                buffer := Wsa_Buffer.{ cast(u32) min(op.length, SEND_CHUNK), op.buffer };
+                buffer := Winsock.WSABUF.{ cast(u32) min(op.length, SEND_CHUNK), cast(*u8) op.buffer };
 
-                result := win_send(handle, *buffer, 1, null, 0, *op.overlapped, null);
+                result := Winsock.WSASend(socket, *buffer, 1, null, 0, *op.overlapped, null);
 
-                return iocp_started(op, result == 0, win_wsa_error());
+                return iocp_started(op, result == 0, wsa_error());
 
             case .READ; #through;
             case .WRITE;
@@ -176,6 +186,7 @@ Iocp_State :: struct {
         return iocp_fail(op, E_INVAL);
     }
 
+    // Starts an AcceptEx on the listener; true when it failed at once and the op is already done.
     iocp_accept :: (state: *Iocp_State, op: *Op) -> bool {
         // The socket that will be the connection must exist before AcceptEx, in the listener's family.
         name: Sock_Storage;
@@ -192,14 +203,14 @@ Iocp_State :: struct {
 
         op.aux = socket;
 
-        call := cast(Accept_Ex) state.accept_ex;
+        call := cast(LPFN_ACCEPTEX) state.accept_ex;
         received: u32;
 
-        succeeded := call(op.handle.fd, socket, *op.address, 0, ACCEPT_ADDRESS_BYTES, ACCEPT_ADDRESS_BYTES, *received, *op.overlapped) != 0;
-        error := win_wsa_error();
+        succeeded := call(as_socket(op.handle.fd), as_socket(socket), *op.address, 0, ACCEPT_ADDRESS_BYTES, ACCEPT_ADDRESS_BYTES, *received, *op.overlapped) != .FALSE;
+        error := wsa_error();
 
         if iocp_started(op, succeeded, error) {
-            win_close_socket(socket);
+            Winsock.closesocket(as_socket(socket));
 
             return true;
         }
@@ -207,6 +218,7 @@ Iocp_State :: struct {
         return false;
     }
 
+    // Binds the socket and starts a ConnectEx; true when it failed at once and the op is already done.
     iocp_connect :: (state: *Iocp_State, op: *Op) -> bool {
         // ConnectEx wants the socket bound first.
         wildcard: Sock_Storage;
@@ -221,10 +233,10 @@ Iocp_State :: struct {
         result := sys_bind(op.handle.fd, *wildcard, length);
         if result < 0 return iocp_fail(op, -result);
 
-        call := cast(Connect_Ex) state.connect_ex;
+        call := cast(LPFN_CONNECTEX) state.connect_ex;
 
-        succeeded := call(op.handle.fd, *op.address, cast(s32) op.address_length, null, 0, null, *op.overlapped) != 0;
-        error := win_wsa_error();
+        succeeded := call(as_socket(op.handle.fd), cast(*Winsock.sockaddr) *op.address, cast(s32) op.address_length, null, 0, null, *op.overlapped) != .FALSE;
+        error := wsa_error();
 
         return iocp_started(op, succeeded, error);
     }
@@ -239,14 +251,14 @@ Iocp_State :: struct {
             else offset = 0;
         }
 
-        op.overlapped.offset = cast(u32) (offset & 0xffff_ffff);
-        op.overlapped.offset_high = cast(u32) ((offset >> 32) & 0xffff_ffff);
+        op.overlapped.Offset = cast(u32) (offset & 0xffff_ffff);
+        op.overlapped.OffsetHigh = cast(u32) ((offset >> 32) & 0xffff_ffff);
 
         count := cast(u32) min(op.length, MAX_TRANSFER);
         succeeded: bool;
 
-        if op.kind == .READ succeeded = win_read_file(op.handle.fd, op.buffer, count, null, *op.overlapped) != 0;
-        else succeeded = win_write_file(op.handle.fd, op.buffer, count, null, *op.overlapped) != 0;
+        if op.kind == .READ succeeded = Win32.ReadFile(as_handle(op.handle.fd), op.buffer, count, null, *op.overlapped) != .FALSE;
+        else succeeded = Win32.WriteFile(as_handle(op.handle.fd), op.buffer, count, null, *op.overlapped) != .FALSE;
 
         error := win_error();
 
@@ -261,11 +273,12 @@ Iocp_State :: struct {
         return iocp_started(op, succeeded, error);
     }
 
+    // Asks Windows to cancel the op's I/O; IoRing file operations run to the end instead.
     iocp_cancel :: (scheduler: *Scheduler, engine: *Engine, op: *Op) {
         // File operations in an IoRing run to the end.
         if op.uncancelable return;
 
-        win_cancel_io(op.handle.fd, *op.overlapped);
+        CancelIoEx(as_handle(op.handle.fd), *op.overlapped);
     }
 
     // Takes packets for up to `timeout` nanoseconds (forever if negative), finishing operations.
@@ -283,14 +296,14 @@ Iocp_State :: struct {
         // A lost event must never hang a fiber: while the ring owns operations, look at it now and then.
         if state.ring_inflight > 0 && milliseconds > RING_POLL_MILLISECONDS milliseconds = RING_POLL_MILLISECONDS;
 
-        entries: [ENTRIES] Overlapped_Entry;
+        entries: [ENTRIES] OVERLAPPED_ENTRY;
         removed: u32;
 
-        if win_get_completions(state.port, entries.data, ENTRIES, *removed, milliseconds, 0) == 0 {
+        if GetQueuedCompletionStatusEx(as_handle(state.port), entries.data, ENTRIES, *removed, milliseconds, .FALSE) == .FALSE {
             error := win_error();
 
             // The extended call reports a timeout as either code, depending on the Windows version.
-            assert(error == WAIT_TIMEOUT || error == ERROR_TIMEOUT, "Io: GetQueuedCompletionStatusEx failed (%)", error);
+            assert(error == Win32.WAIT_TIMEOUT || error == ERROR_TIMEOUT, "Io: GetQueuedCompletionStatusEx failed (%)", error);
 
             return;
         }
@@ -298,17 +311,17 @@ Iocp_State :: struct {
         for 0..cast(s64) removed - 1 {
             entry := *entries[it];
 
-            if !entry.overlapped {
-                if entry.key == KEY_WAKE {
+            if !entry.lpOverlapped {
+                if entry.lpCompletionKey == KEY_WAKE {
                     if scheduler.waker wake_collect(scheduler);
-                } else if entry.key == KEY_RING {
+                } else if entry.lpCompletionKey == KEY_RING {
                     ring_drain(scheduler, engine);
                 }
 
                 continue;
             }
 
-            iocp_complete(scheduler, engine, cast(*Op) entry.overlapped, cast,trunc(s32) entry.internal, entry.bytes);
+            iocp_complete(scheduler, engine, cast(*Op) entry.lpOverlapped, cast,trunc(s32) entry.Internal, entry.dwNumberOfBytesTransferred);
         }
     }
 
@@ -321,12 +334,12 @@ Iocp_State :: struct {
             case .ACCEPT;
                 if error == 0 {
                     // Makes getsockname/getpeername/shutdown work on the new socket.
-                    listener := op.handle.fd;
-                    win_set_socket_option(op.aux, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, *listener, 8);
+                    listener := as_socket(op.handle.fd);
+                    Winsock.setsockopt(as_socket(op.aux), SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, cast(*u8) *listener, size_of(SOCKET));
 
                     result = op.aux;
                 } else {
-                    win_close_socket(op.aux);
+                    Winsock.closesocket(as_socket(op.aux));
 
                     result = -error;
                 }
@@ -338,7 +351,7 @@ Iocp_State :: struct {
 
             case .CONNECT;
                 if error == 0 {
-                    win_set_socket_option(op.handle.fd, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, null, 0);
+                    Winsock.setsockopt(as_socket(op.handle.fd), SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, null, 0);
 
                     result = 0;
                 } else {
@@ -362,9 +375,12 @@ Iocp_State :: struct {
         finish_op(scheduler, op, result);
     }
 } else {
+    // Does nothing: the IOCP engine exists only on Windows.
     iocp_start :: (engine: *Engine, request: Backend) {}
+    // Does nothing: the IOCP engine exists only on Windows.
     iocp_stop :: (engine: *Engine) {}
 
+    // Finishes `op` at once as unsupported: the IOCP engine exists only on Windows.
     iocp_submit :: (scheduler: *Scheduler, engine: *Engine, op: *Op) -> bool {
         op.result = -E_UNSUPPORTED;
         op.state = .DONE;
@@ -372,7 +388,10 @@ Iocp_State :: struct {
         return true;
     }
 
+    // Does nothing: the IOCP engine exists only on Windows.
     iocp_cancel :: (scheduler: *Scheduler, engine: *Engine, op: *Op) {}
+    // Does nothing: the IOCP engine exists only on Windows.
     iocp_wait :: (scheduler: *Scheduler, engine: *Engine, timeout: s64) {}
+    // Does nothing: the IOCP engine exists only on Windows.
     iocp_post :: (port: s64, key: u64) {}
 }

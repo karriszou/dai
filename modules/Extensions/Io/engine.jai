@@ -9,12 +9,17 @@
 //   - The buffer and address of an operation belong to it until its completion arrives, even after
 //     a cancel. A canceled operation is never abandoned: the fiber stays parked until the engine
 //     reports it.
-//   - A missing kernel feature is never an error: capabilities are probed and the operation
-//     degrades (io_uring falls back to epoll as a whole when the ring cannot be had).
+//   - A missing kernel feature is not an error when nothing was asked for: capabilities are probed
+//     and the operation degrades (io_uring falls back to epoll as a whole when the ring cannot be
+//     had, and `backend_reason` says why). A backend named in `JAI_IO_BACKEND` is never replaced:
+//     if the system cannot give it, the program stops with the reason (`refuse_backend`).
 //   - Results are a byte count or the negative platform errno; `error_from_code` makes them portable.
+
+#scope_module
 
 NANOSECONDS_PER_MILLISECOND :: 1_000_000;
 
+// What a [Handle] refers to, which decides how the engine waits on it.
 Handle_Kind :: enum u8 {
     NONE;
     SOCKET;
@@ -31,6 +36,7 @@ Handle :: struct {
     kind: Handle_Kind;
 }
 
+// What an [Op] asks the engine to do.
 Op_Kind :: enum u8 {
     ACCEPT;
     CONNECT;
@@ -45,6 +51,7 @@ Op_Kind :: enum u8 {
     WAIT_READABLE;
 }
 
+// Where an [Op] is: on the free list, submitted, or finished.
 Op_State :: enum u8 {
     FREE;
     // Described but not yet submitted to the kernel (io_uring), or waiting for readiness (epoll,
@@ -54,13 +61,11 @@ Op_State :: enum u8 {
 }
 
 // The Win32 OVERLAPPED structure. It is the first member of `Op`, so the address the completion
-// port hands back is the address of the operation.
-Overlapped :: struct {
-    internal: u64;
-    internal_high: u64;
-    offset: u32;
-    offset_high: u32;
-    event: s64;
+// port hands back is the address of the operation. Other systems never use it.
+#if OS == .WINDOWS {
+    Overlapped :: Win32.OVERLAPPED;
+} else {
+    Overlapped :: struct {}
 }
 
 // One operation, from submission to completion.
@@ -118,6 +123,8 @@ Internal_Tag :: enum u8 {
     POOL_WAKE;
 }
 
+// One scheduler's link to the system's IO facility: the chosen [Backend], its state, and a free
+// list of operations.
 Engine :: struct {
     allocator: Allocator;
     backend: Backend;
@@ -165,6 +172,8 @@ Fd_State :: struct {
 
 // Starting and stopping
 
+// Picks the backend for `scheduler` (the one `JAI_IO_BACKEND` names, else the best available),
+// starts it and stores the engine on the scheduler.
 engine_start :: (scheduler: *Scheduler) {
     engine := New(Engine);
     engine.allocator = context.allocator;
@@ -174,17 +183,23 @@ engine_start :: (scheduler: *Scheduler) {
     request := requested_backend();
 
     #if OS == .LINUX {
+        if request == .KQUEUE || request == .IOCP || request == .IORING refuse_backend(request, "Linux does not have it");
+
         if request == .NONE || request == .IO_URING {
-            engine.fallback_reason = uring_start(engine);
+            reason := uring_start(engine);
+
             if engine.backend == .IO_URING return;
-        } else if request == .KQUEUE {
-            engine.fallback_reason = "JAI_IO_BACKEND=kqueue is not available on Linux";
+
+            if request == .IO_URING refuse_backend(request, reason);
+
+            // Nothing was asked for: epoll, with the reason on record.
+            engine.fallback_reason = reason;
         }
 
         epoll_start(engine);
         pool_configure(engine);
     } else #if OS == .MACOS {
-        if request == .IO_URING || request == .EPOLL engine.fallback_reason = "JAI_IO_BACKEND names a backend macOS does not have";
+        if request != .NONE && request != .KQUEUE refuse_backend(request, "macOS does not have it");
 
         kqueue_start(engine);
         pool_configure(engine);
@@ -196,6 +211,7 @@ engine_start :: (scheduler: *Scheduler) {
     }
 }
 
+// Stops the engine of `scheduler` and frees it, after pending lookups finish.
 engine_stop :: (scheduler: *Scheduler) {
     engine := scheduler.engine;
     if !engine return;
@@ -223,10 +239,20 @@ engine_stop :: (scheduler: *Scheduler) {
     scheduler.engine = null;
 }
 
-// The backend a user asked for with JAI_IO_BACKEND, or `.NONE` if it is unset or unknown.
+// Stops the program: the backend a user named in JAI_IO_BACKEND cannot be used, and using another
+// one would hide it.
+refuse_backend :: (backend: Backend, reason: string) {
+    print("Io: JAI_IO_BACKEND=% cannot be used: %\n", name_of_backend(backend), reason, to_standard_error = true);
+    exit(1);
+}
+
+// The backend a user asked for with JAI_IO_BACKEND, or `.NONE` if it is unset or empty. A name that
+// is no backend stops the program.
 requested_backend :: () -> Backend {
     scratch: [256] u8;
     name := env_text("JAI_IO_BACKEND", *scratch);
+
+    if name.count == 0 return .NONE;
 
     if name == "io_uring" return .IO_URING;
     if name == "epoll" return .EPOLL;
@@ -234,15 +260,19 @@ requested_backend :: () -> Backend {
     if name == "iocp" return .IOCP;
     if name == "ioring" return .IORING;
 
+    print("Io: JAI_IO_BACKEND=% is not a backend: use io_uring, epoll, kqueue, iocp or ioring\n", name, to_standard_error = true);
+    exit(1);
+
     return .NONE;
 }
 
 #if OS != .WINDOWS {
-    c_getenv :: (name: *u8) -> *u8 #foreign libc "getenv";
+    #import "internal/libc";
 }
 
 // Operations
 
+// An [Op] of `kind` on `handle`, taken from the engine's free list or allocated, in state `.PENDING`.
 new_op :: (engine: *Engine, kind: Op_Kind, handle: Handle) -> *Op {
     op := engine.free_ops;
     if op engine.free_ops = op.next;
@@ -257,6 +287,7 @@ new_op :: (engine: *Engine, kind: Op_Kind, handle: Handle) -> *Op {
     return op;
 }
 
+// Puts `op` back on the engine's free list.
 free_op :: (engine: *Engine, op: *Op) {
     op.state = .FREE;
     op.next = engine.free_ops;
@@ -369,6 +400,7 @@ begin_op :: (kind: Op_Kind, handle: Handle) -> *Op {
     return new_op(scheduler.engine, kind, handle);
 }
 
+// Returns an operation from [begin_op] to the running scheduler's free list.
 end_op :: (op: *Op) {
     scheduler := current_scheduler();
 

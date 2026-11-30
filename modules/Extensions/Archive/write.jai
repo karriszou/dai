@@ -1,4 +1,14 @@
-// Encodes entries into an owned byte buffer. Example: bytes, e := encode_archive(items, .ZIP);
+// Writes `items` as an archive into a new buffer, which the caller frees.
+//
+// Fails like [write_archive]; the buffer is then empty. The output is limited by
+// `limits.max_archive`.
+//
+// ```jai
+// items := Archive_Item.[.{ name = "notes/todo.txt", data = cast([] u8) "ship it" }];
+// bytes, error := encode_archive(items, .ZIP);
+// defer free(bytes.data);
+// assert(error.kind == .NONE && bytes[0] == #char "P" && bytes[1] == #char "K");
+// ```
 encode_archive :: (items: [] Archive_Item, format: Archive_Format, limits := Archive_Limits.{}) -> [] u8, Archive_Error {
     buffer: Archive_Buffer;
     error := write_archive(Archive_Writer.{ data = *buffer, write_proc = buffer_write }, items, format, limits);
@@ -11,8 +21,27 @@ encode_archive :: (items: [] Archive_Item, format: Archive_Format, limits := Arc
     return .{ buffer.bytes.count, buffer.bytes.data }, .{};
 }
 
-// Writes to a sink without seeking; ZIP uses data descriptors. Deflate buffers one entry.
-// Example: error := write_archive(sink, items, .ZIP);
+// Writes `items` as an archive to `writer`, in order and without seeking back.
+//
+// Every item is checked before anything is written: an invalid name (bad UTF-8 or a NUL),
+// a payload on a non-file, a link in a ZIP or a special entry fails with `.INVALID` or
+// `.UNSUPPORTED`, and sizes past `limits` with `.LIMIT`. A `.DEFLATE` item is compressed in memory
+// first; `.TAR_GZIP` builds the whole TAR in memory. A ZIP entry over 4 GiB is written as ZIP64; `limits.zip64_from` lowers that cut-off. A
+// writer that returns `false` stops the call with `.IO`, after part of the archive was written.
+//
+// ```jai
+// collect :: (data: *void, bytes: [] u8) -> bool {
+//     builder := cast(*String_Builder) data;
+//     append(builder, bytes.data, bytes.count);
+//     return true;
+// }
+//
+// builder: String_Builder;
+// defer free_buffers(*builder);
+// items := Archive_Item.[.{ name = "a.txt", data = cast([] u8) "hi" }];
+// error := write_archive(.{ data = *builder, write_proc = collect }, items, .TAR);
+// assert(error.kind == .NONE && builder_string_length(*builder) == 2048);
+// ```
 write_archive :: (writer: Archive_Writer, items: [] Archive_Item, format: Archive_Format, limits := Archive_Limits.{}) -> Archive_Error {
     if !valid_limits(limits) || items.count > limits.max_entries return problem(.LIMIT, "invalid limits or entry count");
 
@@ -28,7 +57,7 @@ write_archive :: (writer: Archive_Writer, items: [] Archive_Item, format: Archiv
 
         metadata += it.link.count;
         total += it.data.count;
-        if !valid_utf8(cast([] u8) it.name) || !valid_utf8(cast([] u8) it.link) return problem(.INVALID, "invalid UTF-8", 0, it.name);
+        if !Utf8.is_valid(cast([] u8) it.name) || !Utf8.is_valid(cast([] u8) it.link) return problem(.INVALID, "invalid UTF-8", 0, it.name);
 
         for c: it.name {
             if c == 0 return problem(.INVALID, "NUL in name", 0, it.name);
@@ -58,7 +87,7 @@ write_archive :: (writer: Archive_Writer, items: [] Archive_Item, format: Archiv
     w: Archive_Output;
     w.writer = writer;
     w.limit = limits.max_archive;
-    if format == .ZIP return zip_write(*w, items);
+    if format == .ZIP return zip_write(*w, items, limits.zip64_from);
 
     return tar_write(*w, items);
 }
@@ -104,7 +133,8 @@ put :: (b: [] u8, p: s64, value: u64, width: s64) {
     for 0..width - 1 b[p + it] = cast,trunc(u8) (value >> cast(u64) (8 * it));
 }
 
-zip_write :: (w: *Archive_Output, items: [] Archive_Item) -> Archive_Error {
+zip_write :: (w: *Archive_Output, items: [] Archive_Item, zip64_from: s64) -> Archive_Error {
+    from := cast(u64) zip64_from;
     central: Archive_Buffer;
 
     defer array_free(central.bytes);
@@ -123,8 +153,8 @@ zip_write :: (w: *Archive_Output, items: [] Archive_Item) -> Archive_Error {
         size := cast(u64) it.data.count;
         compressed := cast(u64) packed.count;
         offset := cast(u64) w.at;
-        wide := size >= 0xffffffff || compressed >= 0xffffffff;
-        wide_offset := offset >= 0xffffffff;
+        wide := size >= from || compressed >= from;
+        wide_offset := offset >= from;
         crc := Deflate.crc32(it.data);
         h: [30] u8;
 
@@ -217,7 +247,7 @@ zip_write :: (w: *Archive_Output, items: [] Archive_Item) -> Archive_Error {
     emit(w, central.bytes);
     count := cast(u64) items.count;
     size := cast(u64) central.bytes.count;
-    wide := start >= 0xffffffff || size >= 0xffffffff || count >= 65535;
+    wide := start >= from || size >= from || count >= 65535;
 
     if wide {
         end := cast(u64) w.at;
@@ -243,10 +273,11 @@ zip_write :: (w: *Archive_Output, items: [] Archive_Item) -> Archive_Error {
     end: [22] u8;
 
     put(end, 0, 0x06054b50, 4);
-    put(end, 8, min(count, 65535), 2);
-    put(end, 10, min(count, 65535), 2);
-    put(end, 12, min(size, 0xffffffff), 4);
-    put(end, 16, min(start, 0xffffffff), 4);
+    // With ZIP64 records the classic fields hold the all-ones marker, which sends a reader to them.
+    put(end, 8, ifx wide then 65535 else count, 2);
+    put(end, 10, ifx wide then 65535 else count, 2);
+    put(end, 12, ifx wide then 0xffffffff else size, 4);
+    put(end, 16, ifx wide then 0xffffffff else start, 4);
     emit(w, end);
 
     return w.error;

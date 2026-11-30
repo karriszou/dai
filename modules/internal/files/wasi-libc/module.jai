@@ -4,6 +4,14 @@ FILE :: struct {};
 DIR :: struct {};
 mode_t :: u32;
 
+#import "internal/libc";
+
+#if size_of(*void) == 4 {
+    size_t :: u32;
+} else {
+    size_t :: u64;
+}
+
 SEEK_SET :: 0;
 SEEK_CUR :: 1;
 SEEK_END :: 2;
@@ -11,8 +19,8 @@ SEEK_END :: 2;
 fopen :: (name: *u8, mode: *u8) -> *FILE #foreign libc;
 close :: (fd: s32) -> s32 #foreign libc; @FreesArgument
 fclose :: (file: *FILE) -> s32 #foreign libc; @FreesArgument
-fread :: (data: *void, size: u64, count: u64, file: *FILE) -> u64 #foreign libc;
-fwrite :: (data: *void, size: u64, count: u64, file: *FILE) -> u64 #foreign libc;
+fread :: (data: *void, size: size_t, count: size_t, file: *FILE) -> size_t #foreign libc;
+fwrite :: (data: *void, size: size_t, count: size_t, file: *FILE) -> size_t #foreign libc;
 fflush :: (file: *FILE) -> s32 #foreign libc;
 ferror :: (file: *FILE) -> s32 #foreign libc;
 fseeko :: (file: *FILE, offset: s64, origin: s32) -> s32 #foreign libc;
@@ -24,14 +32,12 @@ EINVAL :: 22;
 ENOSYS :: 38;
 EAFNOSUPPORT :: 97;
 
-errno_location :: () -> *s32 #foreign libc "__errno_location";
-
 errno :: () -> OS_Error_Code {
-    return errno_location().*;
+    return c_errno_address().*;
 }
 
 set_errno :: (code: OS_Error_Code) {
-    errno_location().* = code;
+    c_errno_address().* = code;
 }
 
 // The Linux x86-64 layouts, which Wasi_Runtime and the interpreter's sandbox both fill in.
@@ -79,7 +85,7 @@ readdir :: (directory: *DIR) -> *dirent #foreign libc;
 
 ERANGE :: 34;
 
-getcwd :: (buffer: *u8, size: u64) -> *u8 #foreign libc;
+getcwd :: (buffer: *u8, size: size_t) -> *u8 #foreign libc;
 chdir :: (name: *u8) -> s32 #foreign libc;
 rename :: (old: *u8, new: *u8) -> s32 #foreign libc;
 unlink :: (name: *u8) -> s32 #foreign libc;

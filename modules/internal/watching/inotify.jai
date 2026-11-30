@@ -2,12 +2,12 @@
 L :: #import "internal/bindings/inotify";
 P :: #import "internal/bindings/posix-api";
 HT :: #import "Hash_Table";
+#import "Hash_Table";
 U :: #import "File_Utilities";
 R :: #import "internal/watching/event-records";
 Strings :: #import "String";
 
-inotify_libc :: #library,system "c"; @native(external)
-system_free :: (memory: *void) #foreign inotify_libc "free"; @FreesArgument
+#import "internal/libc";
 
 Pending_Move :: struct {
     cookie: u32;
@@ -68,7 +68,7 @@ backend_add_directory :: (watcher: *$T/File_Watcher, state: *State, path: string
         return false;
     }
 
-    defer system_free(absolute);
+    defer c_free(absolute);
     count: int;
     while absolute[count] != 0 count += 1;
 
@@ -264,7 +264,7 @@ backend_drain :: (watcher: *$T/File_Watcher, state: *State) -> bool {
             if !handle_inotify(watcher, state, record) return false;
         }
 
-        count := P.read(state.descriptor, watcher.inotify_data, cast(u64) watcher.buffer_size);
+        count := P.read(state.descriptor, watcher.inotify_data, cast(P.size_t) watcher.buffer_size);
         if count < 0 {
             error := cast(s32) P.errno();
             if error == P.EINTR continue;

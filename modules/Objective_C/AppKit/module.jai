@@ -1,5 +1,8 @@
-// Reviewed AppKit facade; contextual window fields remain in objective-c.md.
-// Complete class/member/enum contracts: docs/specs/stdlib/modules/appkit.md.
+// AppKit windows, panels and cursors on macOS, as classes to call through `Objective_C`.
+//
+// [NSWindow] covers creating and configuring a window, [NSOpenPanel] and [NSSavePanel] the file dialogs, and
+// [NSCursor] the mouse cursor. [NSApplicationMain] starts the application's main loop.
+
 #assert OS == .MACOS, "Objective_C/AppKit requires macOS";
 
 using NSWindowCollectionBehavior :: enum_flags O.NSUInteger {
@@ -239,7 +242,7 @@ Cocoa :: #library,system "Cocoa"; @native(external)
 
 O :: #import "Objective_C";
 
-#library,system,link_always "AppKit"; @native(external)
+appkit_link :: #library,system,link_always "AppKit"; @native(external)
 libobjc :: #library,system "objc"; @native(external)
 binding_send :: () #foreign libobjc "objc_msgSend";
 #if CPU == .X64 binding_send_stret :: () #foreign libobjc "objc_msgSend_stret";
@@ -256,7 +259,9 @@ send_nothing :: (receiver: *void, selector: string) {
     send(receiver, O.selector(selector));
 }
 
-class_named :: (name: *u8) -> *void #foreign libobjc "objc_getClass";
+Objc :: #import "internal/objc-runtime";
+
+class_named :: Objc.objc_getClass;
 
 current_cursor :: (selector: string) -> *NSCursor {
     return send_result(class_named("NSCursor"), selector, *NSCursor);

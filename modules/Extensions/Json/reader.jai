@@ -797,36 +797,6 @@ find_backslash :: (raw: string, from: int) -> int {
     return raw.count;
 }
 
-append_utf8 :: (dest: *u8, code: int) -> int {
-    if code < 0x80 {
-        dest[0] = cast,no_check(u8) code;
-
-        return 1;
-    }
-
-    if code < 0x800 {
-        dest[0] = cast,no_check(u8) (0xc0 | (code >> 6));
-        dest[1] = cast,no_check(u8) (0x80 | (code & 0x3f));
-
-        return 2;
-    }
-
-    if code < 0x10000 {
-        dest[0] = cast,no_check(u8) (0xe0 | (code >> 12));
-        dest[1] = cast,no_check(u8) (0x80 | ((code >> 6) & 0x3f));
-        dest[2] = cast,no_check(u8) (0x80 | (code & 0x3f));
-
-        return 3;
-    }
-
-    dest[0] = cast,no_check(u8) (0xf0 | (code >> 18));
-    dest[1] = cast,no_check(u8) (0x80 | ((code >> 12) & 0x3f));
-    dest[2] = cast,no_check(u8) (0x80 | ((code >> 6) & 0x3f));
-    dest[3] = cast,no_check(u8) (0x80 | (code & 0x3f));
-
-    return 4;
-}
-
 // Resolves the escapes of a string that scan_string accepted. The result is never longer
 // than `raw`.
 unescape_into :: (raw: string, dest: *u8) -> int {
@@ -869,7 +839,7 @@ unescape_into :: (raw: string, dest: *u8) -> int {
                 code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
             }
 
-            out += append_utf8(*dest[out], code);
+            out += Utf8.encode(cast(u32) code, *dest[out]);
 
             continue;
         }
@@ -1481,72 +1451,88 @@ take_members :: (r: *Json_Reader, base: int) -> [..] Json_Member {
 json_read_value :: (r: *Json_Reader, out: *Json_Value) -> bool {
     c := json_peek(r);
 
+    // The recursion runs through the two container readers only. Each keeps its frame small, so
+    // a document at the nesting limit fits a fiber's stack even in a build without optimizations.
+    if c == #char "{" return read_object_value(r, out);
+    if c == #char "[" return read_array_value(r, out);
+
+    return read_scalar_value(r, out, c);
+}
+
+#scope_module
+
+read_object_value :: (r: *Json_Reader, out: *Json_Value) -> bool {
+    if !json_begin_object(r) return false;
+
+    out.kind = .OBJECT;
+
+    base := r.members.count;
+    first := true;
+    ok := true;
+
+    while true {
+        key, status := json_object_next(r, *first);
+
+        if status == .ERROR {
+            ok = false;
+
+            break;
+        }
+
+        if status == .END break;
+
+        member: Json_Member;
+        // Empty decoded strings use static empty storage throughout Json.
+        member.key = json_keep_key(r, key);
+        ok = json_read_value(r, *member.value);
+
+        array_add(*r.members, member);
+
+        if !ok break;
+    }
+
+    out.members = take_members(r, base);
+
+    return ok;
+}
+
+read_array_value :: (r: *Json_Reader, out: *Json_Value) -> bool {
+    if !json_begin_array(r) return false;
+
+    out.kind = .ARRAY;
+
+    base := r.values.count;
+    first := true;
+    ok := true;
+
+    while true {
+        status := json_array_next(r, *first);
+
+        if status == .ERROR {
+            ok = false;
+
+            break;
+        }
+
+        if status == .END break;
+
+        item: Json_Value;
+
+        ok = json_read_value(r, *item);
+
+        array_add(*r.values, item);
+
+        if !ok break;
+    }
+
+    out.items = take_values(r, base);
+
+    return ok;
+}
+
+// A string, number, `true`, `false` or `null`; `c` is the next byte.
+read_scalar_value :: (r: *Json_Reader, out: *Json_Value, c: u8) -> bool {
     if c == {
-        case #char "{";
-            if !json_begin_object(r) return false;
-
-            out.kind = .OBJECT;
-
-            base := r.members.count;
-            first := true;
-            ok := true;
-
-            while true {
-                key, status := json_object_next(r, *first);
-
-                if status == .ERROR {
-                    ok = false;
-
-                    break;
-                }
-
-                if status == .END break;
-
-                member: Json_Member;
-                // Empty decoded strings use static empty storage throughout Json.
-                member.key = json_keep_key(r, key);
-                ok = json_read_value(r, *member.value);
-
-                array_add(*r.members, member);
-
-                if !ok break;
-            }
-
-            out.members = take_members(r, base);
-
-            return ok;
-        case #char "[";
-            if !json_begin_array(r) return false;
-
-            out.kind = .ARRAY;
-
-            base := r.values.count;
-            first := true;
-            ok := true;
-
-            while true {
-                status := json_array_next(r, *first);
-
-                if status == .ERROR {
-                    ok = false;
-
-                    break;
-                }
-
-                if status == .END break;
-
-                item: Json_Value;
-
-                ok = json_read_value(r, *item);
-
-                array_add(*r.values, item);
-
-                if !ok break;
-            }
-
-            out.items = take_values(r, base);
-
-            return ok;
         case #char "\"";
             text, ok := json_read_string(r);
 
@@ -1652,7 +1638,7 @@ finish_error :: (r: *Json_Reader) -> Json_Error {
     return error;
 }
 
-// Unaligned little-endian loads for the generated key matchers.
+// Unaligned loads in the target's byte order for the generated key matchers.
 json_load64 :: inline (p: *u8) -> u64 {
     return (cast(*u64) p).*;
 }

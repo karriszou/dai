@@ -1,3 +1,5 @@
+// Lexes a `"..."` string literal and stores its value, escapes decoded, in `string_value`,
+// allocated with `context.allocator`. Reports a parse error when it isn't closed.
 make_string_constant :: (lexer: *J.Lexer) -> *J.Token {
     result := get_unused_token(lexer);
     result.type = .STRING;
@@ -118,7 +120,6 @@ skip_header_gap :: (lexer: *J.Lexer) {
 // comments, then the body up to the first line that starts with the name. Text may follow the name
 // on that line; it is left for the next token.
 parse_here_string :: (lexer: *J.Lexer) -> *J.Token {
-    Basic.assert(lexer.num_incoming_tokens == 0, "here-string parsing requires empty buffered lookahead");
     line := lexer.current_line_number;
     column := lexer.current_character_index;
 
@@ -221,6 +222,7 @@ parse_here_string :: (lexer: *J.Lexer) -> *J.Token {
     return null;
 }
 
+// Returns the number of newlines in a string token's value, or 0 for a token that isn't a string.
 count_herestring_lines :: (lexer: *J.Lexer, token: *J.Token) -> s64 {
     if !token || token.type != .STRING return 0;
     lines: s64;

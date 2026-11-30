@@ -1,6 +1,5 @@
 target_triple :: (cpu: CPU_Tag) -> string {
-    if cpu == .ARM64 return "arm64-apple-ios";
-    return "x86_64-apple-ios";
+    return Target_Triple.default_target_triple(.IOS, cpu);
 }
 
 ios_sdk_path :: () -> string {
@@ -14,6 +13,7 @@ simulator_sdk_path :: () -> string {
 }
 
 #scope_file
+Target_Triple :: #import "internal/target-triple";
 Native :: #import "internal/bindings/native";
 
 ios_path: string;
@@ -23,14 +23,13 @@ sdk_popen :: (command: *u8, mode: *u8) -> *void #foreign libc "popen";
 sdk_pclose :: (stream: *void) -> s32 #foreign libc "pclose";
 sdk_fread :: (ptr: *void, size: u64, count: u64, stream: *void) -> u64 #foreign libc "fread";
 sdk_ferror :: (stream: *void) -> s32 #foreign libc "ferror";
-sdk_write :: (fd: s32, ptr: *u8, count: u64) -> s64 #foreign libc "write"; @WritesOutput(0)
 
 #import "internal/libc";
 
 sdk_log_failure :: (message: string) {
     written: s64;
     while written < message.count {
-        result := sdk_write(2, message.data + written, cast(u64) (message.count - written));
+        result := c_write(2, message.data + written, cast(u64) (message.count - written));
         if result <= 0 c_abort();
         written += result;
     }

@@ -1,3 +1,11 @@
+// Runs `adb` with `command_args` and returns whether it exited with status 0.
+//
+// Returns the success flag, the captured standard output and error (both owned by the caller), and the exit
+// code (0 when the process did not exit normally). Finds `adb` in the SDK's `platform-tools` on first use and
+// starts the `adb` server before every call. With `device_serial` empty the call targets `adb_device_serial`
+// when that is set. For `shell` commands, each argument containing a space is wrapped in double quotes unless
+// `try_and_escape_spaces_in_shell_arguments` is false. A missing command or `adb`, or a failed server start,
+// returns false; the server start failure also fails an assertion.
 adb :: (command_args: ..string, device_serial := "", log_adb_command_errors := false, print_captured_output := false, loc := #caller_location, try_and_escape_spaces_in_shell_arguments := true) -> (bool, output_string := "", error_string := "", exit_code := 0) {
     C :: #import "Process";
 
@@ -67,6 +75,10 @@ adb :: (command_args: ..string, device_serial := "", log_adb_command_errors := f
     return success, output, errors, code;
 }
 
+// Returns the version information printed by `adb version`, and whether it could be read.
+//
+// The strings point into temporary storage. Returns `false` when `adb` fails or the output has an unexpected
+// shape.
 adb_version :: () -> Adb_Version_Info, bool {
     success, output, errors := adb("version");
 
@@ -90,6 +102,11 @@ adb_version :: () -> Adb_Version_Info, bool {
     return info, true;
 }
 
+// Returns the devices listed by `adb devices -l`.
+//
+// With `return_only_ready_devices` only devices in the `.READY` state are kept. The array and its strings are
+// in temporary storage. Returns `false` and an empty array when `adb` fails; a malformed list also fails an
+// assertion.
 adb_devices :: (return_only_ready_devices := false) -> bool, [] Adb_Device {
     success, output, errors := adb("devices", "-l");
 
@@ -160,45 +177,10 @@ adb_devices :: (return_only_ready_devices := false) -> bool, [] Adb_Device {
 #scope_module
 #import "Basic";
 
-cached_adb_path: string;
-cached_adb_allocator: Allocator;
-
-retain_adb_path :: (path: string) -> bool {
-    allocator := context.default_allocator;
-    if !allocator.proc {
-        adb_failure("ADB cache requires a durable default allocator");
-        return false;
-    }
-
-    copy: string;
-
-    {
-        push_allocator(allocator);
-        copy = copy_string(path);
-    }
-
-    if copy.count != path.count || (path.count > 0 && !copy.data) return false;
-
-    if cached_adb_path.data {
-        push_allocator(cached_adb_allocator);
-        free(cached_adb_path);
-    }
-
-    cached_adb_path = copy;
-    cached_adb_allocator = allocator;
-    __adb_path = copy;
-
-    return true;
-}
-
 starts :: (text: string, prefix: string) -> bool {
     if text.count < prefix.count return false;
     for index: 0..prefix.count - 1 if text[index] != prefix[index] return false;
     return true;
-}
-
-after_prefix :: (text: string, prefix: string) -> string {
-    return .{ text.count - prefix.count, text.data + prefix.count };
 }
 
 take_line :: (remaining: *string) -> string {
@@ -232,6 +214,64 @@ take_word :: (remaining: *string) -> string {
     return result;
 }
 
+adb_failure :: (message: string) {
+    context.logger(message, context.logger_data, Log_Info.{ common_flags = .ERROR });
+    assert(false, message);
+}
+
+quote_remote :: (text: string) -> string {
+    builder: String_Builder;
+
+    defer free_buffers(*builder);
+    append(*builder, "'");
+
+    for byte: text {
+        if byte == #char "'" append(*builder, "'\"'\"'");
+        else append(*builder, *byte, 1);
+    }
+
+    append(*builder, "'");
+
+    return builder_to_string(*builder);
+}
+
+#scope_file
+
+cached_adb_path: string;
+cached_adb_allocator: Allocator;
+
+retain_adb_path :: (path: string) -> bool {
+    allocator := context.default_allocator;
+    if !allocator.proc {
+        adb_failure("ADB cache requires a durable default allocator");
+        return false;
+    }
+
+    copy: string;
+
+    {
+        push_allocator(allocator);
+        copy = copy_string(path);
+    }
+
+    if copy.count != path.count || (path.count > 0 && !copy.data) return false;
+
+    if cached_adb_path.data {
+        push_allocator(cached_adb_allocator);
+        free(cached_adb_path);
+    }
+
+    cached_adb_path = copy;
+    cached_adb_allocator = allocator;
+    __adb_path = copy;
+
+    return true;
+}
+
+after_prefix :: (text: string, prefix: string) -> string {
+    return .{ text.count - prefix.count, text.data + prefix.count };
+}
+
 parse_state :: (word: string) -> Adb_Device.Connection_State {
     if word == "device" return .DEVICE;
     if word == "offline" return .OFFLINE;
@@ -245,11 +285,6 @@ parse_state :: (word: string) -> Adb_Device.Connection_State {
     if word == "sideload" return .SIDELOAD;
 
     return .UNKNOWN;
-}
-
-adb_failure :: (message: string) {
-    context.logger(message, context.logger_data, Log_Info.{ common_flags = .ERROR });
-    assert(false, message);
 }
 
 escape_spaces :: (text: string) -> string {
@@ -271,20 +306,4 @@ escape_spaces :: (text: string) -> string {
     result[index] = 34;
 
     return result;
-}
-
-quote_remote :: (text: string) -> string {
-    builder: String_Builder;
-
-    defer free_buffers(*builder);
-    append(*builder, "'");
-
-    for byte: text {
-        if byte == #char "'" append(*builder, "'\"'\"'");
-        else append(*builder, *byte, 1);
-    }
-
-    append(*builder, "'");
-
-    return builder_to_string(*builder);
 }

@@ -1,37 +1,57 @@
+// Returns a glyph id as the integer key of the glyph tables.
 glyph_id_to_hash_key :: (x: u32) -> int {
     return cast(int) x;
 }
 
+// Returns whether `utf32` is an ASCII digit, `0` to `9`.
 isdigit :: (utf32: u32) -> bool {
     return utf32 >= #char "0" && utf32 <= #char "9";
 }
 
+// Returns whether `utf32` is in the Latin ranges: up to U+024F, or U+2000 to U+218F.
 is_latin :: (utf32: u32) -> bool {
     return utf32 <= 0x24f || (utf32 >= 0x2000 && utf32 <= 0x218f);
 }
 
+// Returns whether the first `length` bytes at `source` are one complete, valid UTF-8 character.
+//
+// A null `source` or a `length` outside 1 to 4 gives false.
 isLegalUTF8 :: (source: *u8, length: s64) -> bool {
     if !source || length < 1 || length > 4 return false;
     _, consumed, result := Unicode.character_utf8_to_utf32(source, length, true);
     return result == .CONVERSION_OK && consumed == length;
 }
 
-// Loads a font file at a size, reusing the font if it was loaded at that size before. Returns null if the file can't be read.
+// Loads a font file at a size, reusing the font if that file was loaded at that size before. Returns null if the file can't be read.
+//
+// Files are told apart by their `path` and `name` together, so two fonts with the same `name` in different folders are two fonts.
 //
 // Sizes are in drawing units. With `pixel_scale` above 1 (a Retina window) the glyphs are made at `pixel_height * pixel_scale`
 // device pixels and drawn at 1/`pixel_scale`, so text stays sharp.
 get_font_at_size :: (path: string, name: string, pixel_height: int, pixel_scale := 1.0) -> *Dynamic_Font {
     device_height := device_font_height(pixel_height, pixel_scale);
-    for entry: dynamic_fonts if entry.key == name && entry.font.character_height == device_height && same_scale(entry.font.pixel_scale, pixel_scale) return entry.font;
+    filename := font_file_name(path, name);
+
+    defer Basic.free(filename);
+    for entry: dynamic_fonts if entry.key == filename && entry.font.character_height == device_height && same_scale(entry.font.pixel_scale, pixel_scale) return entry.font;
+
     return load_font(path, name, pixel_height, pixel_scale);
+}
+
+// The path of a font file: `basename` in the folder `path`, or `basename` alone for an empty `path`. The caller frees it.
+font_file_name :: (path: string, basename: string) -> string {
+    if path.count == 0 return Basic.copy_string(basename);
+    return Basic.sprint("%/%", path, basename);
 }
 
 SCALE_TOLERANCE :: 0.001;
 
+// Returns whether two pixel scales differ by less than `SCALE_TOLERANCE`.
 same_scale :: (a: float, b: float) -> bool {
     return a - b < SCALE_TOLERANCE && b - a < SCALE_TOLERANCE;
 }
 
+// Returns `pixel_height` times `pixel_scale` rounded to the nearest device pixel, at least 1.
 device_font_height :: (pixel_height: int, pixel_scale: float) -> int {
     height := cast(int) (pixel_height * pixel_scale + 0.5);
     if height < 1 height = 1;
@@ -54,12 +74,7 @@ load_font :: (path: string, basename: string, pixel_height: int, pixel_scale := 
     persistent := font_context();
 
     push_context, defer_pop persistent;
-    filename := Basic.sprint("%/%", path, basename);
-
-    if path.count == 0 {
-        Basic.free(filename);
-        filename = Basic.copy_string(basename);
-    }
+    filename := font_file_name(path, basename);
 
     defer Basic.free(filename);
     loaded := make_loaded_font(filename);
@@ -74,7 +89,7 @@ load_font :: (path: string, basename: string, pixel_height: int, pixel_scale := 
     }
 
     result.pixel_scale = pixel_scale;
-    Basic.array_add(*dynamic_fonts, Dynamic_Storage.{ result, loaded, Basic.copy_string(basename) });
+    Basic.array_add(*dynamic_fonts, Dynamic_Storage.{ result, loaded, Basic.copy_string(filename) });
 
     return result;
 }
@@ -114,6 +129,7 @@ get_font_at_size :: (memory: [] u8, pixel_height: int, pixel_scale := 1.0) -> *D
     return result;
 }
 
+// Initializes `result` as `loaded_font` at `pixel_height` device pixels.
 load_font_part_2 :: (result: *Dynamic_Font, loaded_font: Loaded_Font, pixel_height: int) {
     if !initialize_dynamic_font(result, loaded_font, pixel_height) return;
 }
@@ -191,6 +207,7 @@ prepare_text :: (font: *Dynamic_Font, text: string, effect_flags: Font_Effects =
     return cast(s64) (cast(float) font.temporary_glyphs_width_in_pixels / font.pixel_scale + 0.5);
 }
 
+// Replaces the font's prepared run with the glyphs of `s`.
 convert_to_temporary_glyphs :: (using font: *Dynamic_Font, s: string, effect_flags: Font_Effects) {
     begin_prepare_text(font);
     append_prepare_text(font, s, effect_flags);
@@ -209,7 +226,7 @@ begin_prepare_text :: (using font: *Dynamic_Font) {
     Basic.array_reset_keeping_memory(*current_quads);
 }
 
-/// Adds the glyphs of `s` to the run; byte offsets count from the start of this piece.
+// Adds the glyphs of `s` to the run; byte offsets count from the start of this piece.
 //
 // ```jai,no_run,skip_on(wasm)
 // font := load_font("", "Roboto-Regular.ttf", 24);
@@ -251,16 +268,36 @@ append_prepare_text :: (using font: *Dynamic_Font, s: string, effect_flags: Font
 // Closes the run and lays its glyphs out as `font.current_quads`, with the pen at the origin and the
 // baseline at `y = 0`. `draw_prepared_text` draws the same run wherever you like.
 end_prepare_text :: (font: *Dynamic_Font) {
-    generate_quads_for_prepared_text(font, 0, 0, 0);
+    lay_out_prepared_glyphs(font, 0, 0, 0, false);
 }
 
+// Copies the glyph table entries of `source` into `dest`, replacing those with the same key.
 accumulate_glyphs_from_font :: (source: *Dynamic_Font, dest: *Dynamic_Font) {
     persistent := font_context();
     push_context, defer_pop persistent;
     for glyph, key: source.glyph_lookup table_set(*dest.glyph_lookup, key, glyph);
 }
 
+// Fills `font.current_quads` with one quad per prepared glyph, laid out from the pen at `x` with the
+// baseline at `y`, both in drawing units.
+//
+// Quad corners are in drawing units; texture coordinates address the glyph's atlas page.
+//
+// - effect_flags: `Font_Effects` flags. Each glyph is drawn as the font makes its character with these effects, so a run
+//   prepared plain is drawn in small capitals or lining figures with `.SMALLCAPS` or `.LINING_FIGURES`, and the reverse.
+//   The pen moves by the advances of the glyphs drawn. `.NO_KERNING` and `.LEFT_JUSTIFIED` change nothing.
+//
+// ```jai,no_run,skip_on(wasm)
+// font := load_font("", "Roboto-Regular.ttf", 24);
+// prepare_text(font, "Total 1234");
+// generate_quads_for_prepared_text(font, 20, 40, .SMALLCAPS | .LINING_FIGURES);
+// ```
 generate_quads_for_prepared_text :: (font: *Dynamic_Font, x: s64, y: s64, effect_flags: Font_Effects) {
+    lay_out_prepared_glyphs(font, x, y, effect_flags, true);
+}
+
+// `apply_effects` false lays out the glyphs as `prepare_text` and `append_prepare_text` made them.
+lay_out_prepared_glyphs :: (font: *Dynamic_Font, x: s64, y: s64, effect_flags: Font_Effects, apply_effects: bool) {
     persistent := font_context();
 
     push_context, defer_pop persistent;
@@ -270,7 +307,16 @@ generate_quads_for_prepared_text :: (font: *Dynamic_Font, x: s64, y: s64, effect
     pen := cast(s64) (x * scale + 0.5);
     baseline := cast(s64) (y * scale + (ifx y < 0 then -0.5 else 0.5));
 
-    for glyph: font.temporary_glyphs {
+    conversion_failed := font.glyph_conversion_failed;
+
+    for prepared: font.temporary_glyphs {
+        glyph := prepared;
+
+        if apply_effects {
+            resolved := font_glyph(font, prepared.utf32, effect_flags);
+            if resolved glyph = resolved;
+        }
+
         x0 := cast(float) (pen + glyph.offset_x) * inverse;
         y1 := cast(float) (baseline + glyph.offset_y) * inverse;
         x1 := x0 + cast(float) glyph.width * inverse;
@@ -293,6 +339,8 @@ generate_quads_for_prepared_text :: (font: *Dynamic_Font, x: s64, y: s64, effect
         Basic.array_add(*font.current_quads, quad);
         pen += glyph.advance;
     }
+
+    font.glyph_conversion_failed = conversion_failed;
 }
 
 #scope_module

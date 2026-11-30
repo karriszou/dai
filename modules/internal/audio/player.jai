@@ -54,11 +54,7 @@ sound_player_init :: (given_config: Sound_Player_Config) -> bool {
     async_exit = false;
     last_entity_time = audio_wall_time();
 
-    for 0..7 {
-        buffered, minimum := backend_count_buffered_bytes();
-        if buffered >= minimum break;
-        update_from_async_thread(false);
-    }
+    update_from_async_thread(false); // queues the whole fill-ahead before output starts
 
     if !start_output_if_possible() {
         #if VERBOSE context.logger("Sound_Player: output start failed\n", context.logger_data, Log_Info.{});
@@ -114,13 +110,13 @@ sound_player_shutdown :: () {
         unlock_producer();
         release_retired_streams();
         array_free(active_streams);
-        active_streams = .{};
+        active_streams = type_of(active_streams).{};
         array_free(retired_streams);
-        retired_streams = .{};
+        retired_streams = type_of(retired_streams).{};
         array_free(retired_decoders);
-        retired_decoders = .{};
+        retired_decoders = type_of(retired_decoders).{};
         array_free(decoder_windows);
-        decoder_windows = .{};
+        decoder_windows = type_of(decoder_windows).{};
         destroy(*producer_mutex);
         producer_mutex_ready = false;
         destroy(*sound_mutex);
@@ -134,7 +130,7 @@ sound_player_shutdown :: () {
 audio_fatal :: (message: string) {
     // A caller's assertion callback may return. Never continue unsafe teardown
     // or a failed decode loop, even with optional assertions disabled.
-    context.assertion_failed(#caller_location, message);
+    context.assertion_failed(#location(), message);
     exit(1);
 }
 
@@ -451,24 +447,27 @@ update_from_async_thread :: (actually_async: bool) {
 
     buffered, minimum := backend_count_buffered_bytes();
 
-    if !backend_can_fill() return;
-    if buffered >= minimum return;
-
     // Only the producer owns native regions. Native polling/copy/commit do not
     // hold the stream lock; rendering acquires it for each bounded chunk.
     chunk := max(cast(s64) 4096, (minimum + 7) / 8);
     chunk = (chunk + alignment - 1) / alignment * alignment;
-    bytes := min(chunk, minimum - buffered);
-    bytes -= bytes % alignment;
-    if bytes == 0 return;
 
-    regions, success := backend_lock_fill_regions(bytes);
+    // Refill the whole deficit, a chunk per output slot, so one late update does
+    // not leave the queue short until the next one.
+    while buffered < minimum && backend_can_fill() && backend_free_slots() > 0 {
+        bytes := min(chunk, minimum - buffered);
+        bytes -= bytes % alignment;
+        if bytes == 0 return;
 
-    assert(success, "audio output buffer unavailable");
-    fill_sample_buffer(regions.buffer0);
-    if regions.buffer1.count > 0 fill_sample_buffer(regions.buffer1);
+        regions, success := backend_lock_fill_regions(bytes);
 
-    backend_release_fill_regions(regions);
+        assert(success, "audio output buffer unavailable");
+        fill_sample_buffer(regions.buffer0);
+        if regions.buffer1.count > 0 fill_sample_buffer(regions.buffer1);
+
+        backend_release_fill_regions(regions);
+        buffered += bytes;
+    }
 }
 
 // The body of the audio thread.

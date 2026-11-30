@@ -14,17 +14,17 @@ resolved_case_body_indent :: (config: Format_Config) -> int {
 // The tables of a jacket.toml this module reads. Other tables are validated as TOML and
 // ignored; the settings and their messages are the `@toml` notes of Format_Config.
 Config_File :: struct {
-    format: Config_Section; @toml(default, message="format must be a table")
-    doc: Config_Doc; @toml(default, message="doc must be a table")
+    format: Config_Section; @toml(default,message="format~must~be~a~table")
+    doc: Config_Doc; @toml(default,message="doc~must~be~a~table")
 }
 
 Config_Doc :: struct {
-    format: Config_Doc_Section; @toml(default, message="doc.format must be a table")
+    format: Config_Doc_Section; @toml(default,message="doc.format~must~be~a~table")
 }
 
 // `[format]`: the settings plus every key the formatter does not know, in file order.
 Config_Section :: struct {
-    settings: Format_Config; @toml(flatten, default)
+    settings: Format_Config; @toml(flatten,default)
     unknown: [..] Toml.Toml_Unknown; @toml(unknown)
 }
 
@@ -45,7 +45,7 @@ parse_config_into :: (text: string, config: *Format_Config) -> bool, string {
 
     defer Toml.free_toml_value(*file);
 
-    // Unknown keys of both tables are listed in file order.
+    // Both tables are read in file order; the first unknown key is an error.
     format := file.format.unknown;
     docs := file.doc.format.unknown;
     next_format := 0;
@@ -57,9 +57,8 @@ parse_config_into :: (text: string, config: *Format_Config) -> bool, string {
         if take_format {
             entry := format[next_format];
             next_format += 1;
-            array_add(*config.unknown_keys, ifx entry.header then tprint("format.%", entry.path) else copy_string(entry.path));
 
-            continue;
+            return false, tprint("line %: %", config_line(text, entry.start), unknown_setting_message(ifx entry.header then tprint("format.%", entry.path) else entry.path));
         }
 
         entry := docs[next_docs];
@@ -67,8 +66,7 @@ parse_config_into :: (text: string, config: *Format_Config) -> bool, string {
         next_docs += 1;
 
         if entry.header || !is_doc_format_key(entry.path) {
-            array_add(*config.unknown_keys, tprint("doc.format.%", entry.path));
-            continue;
+            return false, tprint("line %: %", config_line(text, entry.start), unknown_setting_message(tprint("doc.format.%", entry.path)));
         }
 
         raw := slice(text, entry.value, entry.end - entry.value);
@@ -80,12 +78,10 @@ parse_config_into :: (text: string, config: *Format_Config) -> bool, string {
     }
 
     // The settings move into the result; the rest of the decoded file is released.
-    keep := config.unknown_keys;
     doc_keep := config.doc_format;
     root := config.root;
 
     config.* = file.format.settings;
-    config.unknown_keys = keep;
     config.doc_format = doc_keep;
     config.root = root;
     file.format.settings = .{};
@@ -142,7 +138,7 @@ move_setting :: (config: *Format_Config, from: *Format_Config, key: string) {
 
         array_free(config.ignore);
         config.ignore = from.ignore;
-        from.ignore = .{};
+        from.ignore = type_of(from.ignore).{};
 
         return;
     }
@@ -180,15 +176,14 @@ without_line_prefix :: (message: string) -> string {
     return message;
 }
 
-FORMAT_KEYS :: string.["indent_width", "case_indent", "case_body_indent", "max_blank_lines", "max_width", "brace_style", "blank_lines_between_items", "blank_line_after_declarations", "blank_lines_around_blocks", "blank_line_between_cases", "blank_line_before_comments", "blank_line_after_guards", "blank_line_before_return", "format_doc_examples", "ignore"];
+FORMAT_KEYS :: string.["indent-width", "case-indent", "case-body-indent", "max-blank-lines", "max-width", "brace-style", "blank-lines-between-items", "blank-line-after-declarations", "blank-lines-around-blocks", "blank-line-between-cases", "blank-line-before-comments", "blank-line-after-guards", "blank-line-before-return", "format-doc-examples", "ignore"];
 
 // The settings `[doc.format]` can override: those of `[format]` that apply to code in a block.
-DOC_FORMAT_KEYS :: string.["indent_width", "case_indent", "case_body_indent", "max_blank_lines", "max_width", "brace_style", "blank_lines_between_items", "blank_line_after_declarations", "blank_lines_around_blocks", "blank_line_between_cases", "blank_line_before_comments", "blank_line_after_guards", "blank_line_before_return"];
+DOC_FORMAT_KEYS :: string.["indent-width", "case-indent", "case-body-indent", "max-blank-lines", "max-width", "brace-style", "blank-lines-between-items", "blank-line-after-declarations", "blank-lines-around-blocks", "blank-line-between-cases", "blank-line-before-comments", "blank-line-after-guards", "blank-line-before-return"];
 
-// The warning for an unknown `[format]` or `[doc.format]` setting `key` found in the config file
-// `file`: it is ignored, and the nearest known key is named when there is one within a third of
-// its length.
-unknown_setting_note :: (key: string, file: string) -> string {
+// The error for an unknown `[format]` or `[doc.format]` setting `key`: it names the nearest known
+// key when there is one within a third of its length.
+unknown_setting_message :: (key: string) -> string {
     prefix := "format.";
     keys: [] string = FORMAT_KEYS;
     name := key;
@@ -203,7 +198,7 @@ unknown_setting_note :: (key: string, file: string) -> string {
 
     path := tprint("%%", prefix, name);
 
-    note := tprint("unknown setting `%` in % (ignored)", path, file);
+    note := tprint("unknown setting `%`", path);
 
     limit := max(1, name.count / 3);
     best := -1;
@@ -320,10 +315,19 @@ setting_moves :: (T: Type) -> string {
 
         if skipped continue;
 
-        print_to_builder(*builder, "if key == \"%\" { config.% = from.%; return; }\n", member.name, member.name, member.name);
+        print_to_builder(*builder, "if key == \"%\" { config.% = from.%; return; }\n", kebab_case(member.name), member.name, member.name);
     }
 
     return builder_to_string(*builder,, temp);
+}
+
+// `name` with each `_` written `-`: a member's key in the file.
+kebab_case :: (name: string) -> string {
+    key := copy_string(name,, temp);
+
+    for *key if it.* == #char "_" it.* = #char "-";
+
+    return key;
 }
 
 // Insertions, deletions and substitutions turning `a` into `b`; names past 63 bytes count as far.

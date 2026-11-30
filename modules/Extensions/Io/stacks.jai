@@ -1,5 +1,8 @@
 // Fiber stacks: one anonymous mapping each, with the lowest pages made inaccessible so that a fiber
-// that overflows its stack faults instead of writing into its neighbour's memory.
+// that overflows its stack faults instead of writing into its neighbour's memory. Windows adds
+// pages for the exception dispatcher (see `map_stack`).
+
+#scope_module
 
 Stack :: struct {
     // Lowest address of the mapping, which is the start of the guard region.
@@ -10,30 +13,38 @@ Stack :: struct {
 }
 
 #if OS == .WINDOWS {
+    // The calls come from the generated bindings (`Win32`, imported in win32.jai), but for the
+    // one they lack. Io's other kernel32 declarations use this library too.
     kernel32 :: #system_library "kernel32"; @native(external)
-    VirtualAlloc :: (address: *void, size: u64, allocation_type: u32, protect: u32) -> *void #foreign kernel32;
-    VirtualProtect :: (address: *void, size: u64, new_protect: u32, old_protect: *u32) -> s32 #foreign kernel32;
-    VirtualFree :: (address: *void, size: u64, free_type: u32) -> s32 #foreign kernel32; @MaybeFreesArgument
-    DiscardVirtualMemory :: (address: *void, size: u64) -> u32 #foreign kernel32;
-
-    MEM_COMMIT :: 0x1000;
-    MEM_RESERVE :: 0x2000;
-    MEM_RELEASE :: 0x8000;
-    PAGE_NOACCESS :: 0x01;
-    PAGE_READWRITE :: 0x04;
+    DiscardVirtualMemory :: (VirtualAddress: *void, Size: u64) -> u32 #foreign kernel32;
 
     // Windows pages are 4 KiB on x64 and arm64 alike.
     page_bytes :: () -> s64 {
         return 4096;
     }
 
+    // Windows delivers an exception on the stack of the faulting code, so a fault that finds no
+    // writable memory below the stack pointer ends the process with the bare access violation. The
+    // guard region is therefore three parts: inaccessible pages at the very bottom, `DISPATCH_RESERVE`
+    // bytes of ordinary memory above them for the exception dispatcher, and one `PAGE_GUARD` page on
+    // top. Running into that page raises `STATUS_GUARD_PAGE_VIOLATION` with the reserve still below,
+    // which is where overflow.jai reports it.
+    DISPATCH_RESERVE :: 128 * 1024;
+
+    // Bytes of the guard region that no access may touch.
+    GUARD_NO_ACCESS :: 16384;
+
     map_stack :: (size: s64, guard: s64) -> *void {
-        base := VirtualAlloc(null, cast(u64) size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        base := Win32.VirtualAlloc(null, cast(u64) size, Win32.MEM_RESERVE | Win32.MEM_COMMIT, Win32.PAGE_READWRITE);
         if !base return null;
 
         previous: u32;
-        if !VirtualProtect(base, cast(u64) guard, PAGE_NOACCESS, *previous) {
-            VirtualFree(base, 0, MEM_RELEASE);
+        page := page_bytes();
+        ok := Win32.VirtualProtect(base, cast(u64) GUARD_NO_ACCESS, Win32.PAGE_NOACCESS, *previous) != .FALSE;
+        ok = ok && Win32.VirtualProtect(base + guard - page, cast(u64) page, Win32.PAGE_READWRITE | Win32.PAGE_GUARD, *previous) != .FALSE;
+
+        if !ok {
+            Win32.VirtualFree(base, 0, Win32.MEM_RELEASE);
             return null;
         }
 
@@ -41,7 +52,7 @@ Stack :: struct {
     }
 
     unmap_stack :: (base: *void, size: s64) {
-        VirtualFree(base, 0, MEM_RELEASE);
+        Win32.VirtualFree(base, 0, Win32.MEM_RELEASE);
     }
 
     discard_pages :: (address: *void, size: s64) {
@@ -50,10 +61,20 @@ Stack :: struct {
 } else {
     libc :: #system_library "libc"; @native(external)
     getpagesize :: () -> s32 #foreign libc;
-    mmap :: (address: *void, length: u64, protection: s32, flags: s32, descriptor: s32, offset: s64) -> *void #foreign libc;
-    mprotect :: (address: *void, length: u64, protection: s32) -> s32 #foreign libc;
-    munmap :: (address: *void, length: u64) -> s32 #foreign libc; @MaybeFreesArgument
-    madvise :: (address: *void, length: u64, advice: s32) -> s32 #foreign libc;
+
+    // `size_t` and `off_t` follow the pointer size: C's `mmap` takes a 32-bit offset on a 32-bit CPU.
+    #if size_of(*void) == 8 {
+        Length :: u64;
+        Offset :: s64;
+    } else {
+        Length :: u32;
+        Offset :: s32;
+    }
+
+    mmap :: (address: *void, length: Length, protection: s32, flags: s32, descriptor: s32, offset: Offset) -> *void #foreign libc;
+    mprotect :: (address: *void, length: Length, protection: s32) -> s32 #foreign libc;
+    munmap :: (address: *void, length: Length) -> s32 #foreign libc; @MaybeFreesArgument
+    madvise :: (address: *void, length: Length, advice: s32) -> s32 #foreign libc;
 
     page_bytes :: () -> s64 {
         return cast(s64) getpagesize();
@@ -63,11 +84,11 @@ Stack :: struct {
         // MAP_PRIVATE | MAP_ANONYMOUS, not reserving swap (MAP_NORESERVE); Linux also gets MAP_STACK.
         #if OS == .MACOS flags: s32 = 0x1002 | 0x40;
         else flags: s32 = 0x22 | 0x4000 | 0x20000;
-        base := mmap(null, cast(u64) size, 3, flags, -1, 0);
+        base := mmap(null, cast(Length) size, 3, flags, -1, 0);
         if base == cast(*void) -1 return null;
 
-        if mprotect(base, cast(u64) guard, 0) != 0 {
-            munmap(base, cast(u64) size);
+        if mprotect(base, cast(Length) guard, 0) != 0 {
+            munmap(base, cast(Length) size);
             return null;
         }
 
@@ -75,15 +96,15 @@ Stack :: struct {
     }
 
     unmap_stack :: (base: *void, size: s64) {
-        munmap(base, cast(u64) size);
+        munmap(base, cast(Length) size);
     }
 
     // The pages stay mapped and read back as zeros; the system takes their memory back at once.
     discard_pages :: (address: *void, size: s64) {
         // macOS keeps the pages of a madvise range resident until it is short of memory, so a fresh
         // zero-fill mapping goes over the old one instead.
-        #if OS == .MACOS mmap(address, cast(u64) size, 3, 0x1002 | 0x40 | 0x10, -1, 0);
-        else madvise(address, cast(u64) size, 4); // MADV_DONTNEED
+        #if OS == .MACOS mmap(address, cast(Length) size, 3, 0x1002 | 0x40 | 0x10, -1, 0);
+        else madvise(address, cast(Length) size, 4); // MADV_DONTNEED
     }
 }
 
@@ -94,6 +115,13 @@ stack_allocate :: (bytes: s64) -> Stack {
     guard = (guard + page - 1) / page * page;
 
     size := (max(bytes, guard + page * 4) + page - 1) / page * page;
+
+    // The room the exception dispatcher needs is added on top, so the usable stack stays `bytes`.
+    #if OS == .WINDOWS {
+        guard += DISPATCH_RESERVE + page;
+        size += DISPATCH_RESERVE + page;
+    }
+
     base := map_stack(size, guard);
 
     stack: Stack;

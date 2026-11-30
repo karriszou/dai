@@ -1,6 +1,18 @@
 // Releases strings and optional pointers owned by a typed row; resets decoded fields. Not for a
 // row read with `Csv_Options.borrow`: use the reader form below.
-// Example: csv_row_free(*row).
+//
+// ```jai
+// User :: struct {
+//     name: string;
+// }
+//
+// r := csv_reader(User, cast([] u8) "ada\n");
+// defer csv_reader_free(*r);
+// user, present, _ := csv_next(*r);
+// assert(present && user.name == "ada");
+// csv_row_free(*user);
+// assert(user.name == "");
+// ```
 csv_row_free :: (value: *$T) {
     #insert -> string {
         return generate_csv(T, .FREE);
@@ -8,8 +20,20 @@ csv_row_free :: (value: *$T) {
 }
 
 // Releases a row of `reader` the way its options allow: with `borrow` only the optional pointers
-// and not the strings, which may be slices of the input; otherwise as csv_row_free(*row).
-// Example: csv_row_free(*reader, *row).
+// and not the strings, which may be slices of the input; otherwise as csv_row_free(*row). Use it
+// in code that does not know how the reader was opened.
+//
+// ```jai
+// User :: struct {
+//     name: string;
+// }
+//
+// r := csv_reader(User, cast([] u8) "ada\n", .{ borrow = true });
+// defer csv_reader_free(*r);
+// user, present, _ := csv_next(*r);
+// assert(present && user.name == "ada");
+// csv_row_free(*r, *user);
+// ```
 csv_row_free :: (reader: *Csv_Reader($Row), value: *Row) {
     if reader.options.borrow {
         #insert -> string {
@@ -18,8 +42,23 @@ csv_row_free :: (reader: *Csv_Reader($Row), value: *Row) {
     } else csv_row_free(value);
 }
 
-// Writes a struct array with a header, honoring @csv(name=...) and @csv(skip).
-// Example: error := csv_write_rows(*builder, users).
+// Writes a header record and then one record per element of `rows`, honoring `@csv(name=...)`
+// and `@csv(skip)`. Fails like [csv_write_record]; records before the failing one stay written.
+//
+// ```jai
+// User :: struct {
+//     name: string;
+//     age: int;
+// }
+//
+// builder: String_Builder;
+// users := User.[.{ "ada", 36 }];
+// error := csv_write_rows(*builder, users, .{ line_ending = .LF });
+// assert(error.kind == .NONE);
+// text := builder_to_string(*builder);
+// defer free(text);
+// assert(text == "name,age\nada,36\n");
+// ```
 csv_write_rows :: (out: *String_Builder, rows: [] $T, options := Csv_Options.{}) -> Csv_Error {
     fields: [..] string;
 
@@ -191,7 +230,7 @@ parse_integer :: (text: string, $T: Type) -> T, bool {
 }
 
 // The powers of ten a `float64` holds exactly.
-EXACT_POWERS :: float64.[1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
+EXACT_POWERS :: float64.[1, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15, 1.0e16, 1.0e17, 1.0e18, 1.0e19, 1.0e20, 1.0e21, 1.0e22];
 
 // Reads `text` as a whole number of type `T`, with the result of `string_to_float64` (`string_to_float`
 // for `float32`) and no text left over. A short plain decimal (`12`, `-3.14159`) has an exact integer

@@ -29,6 +29,8 @@ Parse_Input :: struct {
     filename: string;
     arguments: [] string;
     overlays: [] Source_Overlay;
+    // The absolute paths of the listed sources when they are included by one aggregate file.
+    sources: [] string;
 }
 
 Session :: struct {
@@ -240,9 +242,9 @@ session_close :: (session: *Session) {
     for allocation: session.allocations session.allocator.proc(.FREE, 0, allocation.bytes, allocation.memory, session.allocator.data);
 
     array_free(session.allocations);
-    session.allocations = .{};
-    session.arrays = .{};
-    session.scope_states = .{};
+    session.allocations = type_of(session.allocations).{};
+    session.arrays = type_of(session.arrays).{};
+    session.scope_states = type_of(session.scope_states).{};
     session.generator = null;
     session.parse_input = null;
     session.lifecycle_owned = false;

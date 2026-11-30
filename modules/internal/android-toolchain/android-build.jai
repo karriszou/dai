@@ -159,7 +159,7 @@ android_build_add_tree :: (writer: *Zip_Writer, source: string, prefix: string) 
         success := true;
     }
 
-    state := State.{ writer, root, prefix };
+    state := State.{ writer = writer, root = root, prefix = prefix };
 
     add :: (info: *Build_Files.File_Visit_Info, state: *State) {
         if info.had_error {
@@ -225,7 +225,7 @@ android_build_package :: (options: Android_Build_Options, config: Android_Projec
 
 android_build_remove_tree :: (path: string) -> bool {
     success := true;
-    remove :: (info: *Build_Files.File_Visit_Info, success: *bool) {
+    delete_entry :: (info: *Build_Files.File_Visit_Info, success: *bool) {
         if info.had_error {
             success.* = false;
             return;
@@ -236,7 +236,7 @@ android_build_remove_tree :: (path: string) -> bool {
         } else if !Build_File.file_delete(info.full_name) success.* = false;
     }
 
-    visited := Build_Files.visit_files(path, false, *success, remove, visit_directories = true, follow_directory_symlinks = false);
+    visited := Build_Files.visit_files(path, false, *success, delete_entry, visit_directories = true, follow_directory_symlinks = false);
 
     if !visited || !success return false;
 
@@ -251,13 +251,148 @@ android_build_handmade :: (options: Android_Build_Options, config: Android_Proje
 
     defer free(manifest);
     unsigned := Build_String.path_join(options.intermediate_path, "handmade-unsigned.apk");
+    signed := Build_String.path_join(options.intermediate_path, "handmade-signed.apk");
 
     defer free(unsigned);
+    defer free(signed);
     if !android_build_package(options, config, "", manifest, unsigned) return false, "";
 
-    context.logger("Handmade APK packaging completed; canonical apk_sign/apk_sign2 signing dependency is not implemented\n", context.logger_data, Log_Info.{ common_flags = .ERROR });
+    key: Android_Build_Key;
 
-    return false, "";
+    defer android_build_key_free(*key);
+
+    if options.signing_key_source == .AUTO_GENERATE && !options.use_jks_keystore_in_handmade_mode {
+        if !android_build_generated_direct_key(options, *key) return false, "";
+    } else if !android_build_signing_key(options, *key) return false, "";
+
+    signed_ok, bytes := android_build_sign_in_process(key.key, unsigned);
+    if !signed_ok return false, "";
+
+    defer free(bytes);
+    if !Build_File.write_entire_file(signed, bytes) || !apk_verify(signed) return false, "";
+
+    return android_build_output(options, signed);
+}
+
+// Signs `unsigned` with `key` by this module's own v2 signer, and returns the signed file's bytes.
+android_build_sign_in_process :: (key: Android_Signing_Key, unsigned: string) -> bool, string {
+    if key.kind == .JKS {
+        if !Build_Files.file_exists(key.jks.keystore_path) return false, "";
+        return apk_sign(unsigned, key.jks.keystore_path, key.jks.password);
+    }
+
+    certificate, certificate_ok := Build_File.read_entire_file(key.direct.certificate_path);
+    if !certificate_ok return false, "";
+
+    defer free(certificate);
+    private_key, private_key_ok := Build_File.read_entire_file(key.direct.private_key_path);
+    if !private_key_ok return false, "";
+
+    defer {
+        memset(private_key.data, 0, private_key.count);
+        free(private_key);
+    }
+
+    return apk_sign2(unsigned, private_key, certificate);
+}
+
+// Is the key a build signs with, and the paths this build made for it, which it frees.
+Android_Build_Key :: struct {
+    key: Android_Signing_Key;
+    owned: [2] string;
+}
+
+android_build_key_free :: (key: *Android_Build_Key) {
+    for key.owned free(it);
+    key.* = .{};
+}
+
+// The SDK's debug key, the generated JKS keystore, or the custom key, as `options.signing_key_source` says.
+// The SDK debug keystore is looked up in `~/.android`, then in the SDK `options.sdk_path` or the one found by
+// the environment.
+android_build_signing_key :: (options: Android_Build_Options, key: *Android_Build_Key) -> bool {
+    key.key = options.custom_signing_key;
+
+    if options.signing_key_source == .SDK_DEFAULT_DEBUG {
+        Build_System :: #import "System";
+        home, found_home := Build_System.get_home_directory();
+        path: string;
+
+        if found_home path = Build_String.path_join(home, ".android/debug.keystore");
+
+        if path.count == 0 || !Build_Files.file_exists(path) {
+            free(path);
+            sdk := copy_string(options.sdk_path);
+
+            if sdk.count == 0 {
+                free(sdk);
+                found: bool;
+                found, sdk = android_find_sdk_path();
+                if !found return false;
+            }
+
+            defer free(sdk);
+            path = Build_String.path_join(sdk, "debug.keystore");
+        }
+
+        key.owned[0] = path;
+        key.key.kind = .JKS;
+        key.key.jks.keystore_path = path;
+        key.key.jks.alias = "androiddebugkey";
+        key.key.jks.password = "android";
+    } else if options.signing_key_source == .AUTO_GENERATE {
+        path := Build_String.path_join(options.intermediate_path, "generated-signing-key.jks");
+
+        key.owned[0] = path;
+        key.key.kind = .JKS;
+        key.key.jks.keystore_path = path;
+        key.key.jks.alias = DEFAULT_KEYSTORE_ALIAS;
+        key.key.jks.password = DEFAULT_KEYSTORE_PASSWORD;
+
+        if !Build_Files.file_exists(path) {
+            tool: string = "keytool";
+
+            if options.java_bin_path.count > 0 {
+                #if OS == .WINDOWS key.owned[1] = Build_String.path_join(options.java_bin_path, "keytool.exe");
+                else key.owned[1] = Build_String.path_join(options.java_bin_path, "keytool");
+                tool = key.owned[1];
+            }
+
+            subject := jks_distinguished_name("Jai Android", "Jai", "US");
+
+            defer free(subject);
+            if !jks_run_keytool(tool, path, key.key.jks.alias, key.key.jks.password, "EC", 0, subject, validity_days = 10000) || !Build_Files.file_exists(path) return false;
+        }
+    }
+
+    return true;
+}
+
+// The certificate and private key DER files `generated-signing-key.certificate.der` and
+// `generated-signing-key.private-key.der` in `options.intermediate_path`, made with `openssl` on first use.
+android_build_generated_direct_key :: (options: Android_Build_Options, key: *Android_Build_Key) -> bool {
+    certificate := Build_String.path_join(options.intermediate_path, "generated-signing-key.certificate.der");
+    private_key := Build_String.path_join(options.intermediate_path, "generated-signing-key.private-key.der");
+
+    key.owned[0] = certificate;
+    key.owned[1] = private_key;
+    key.key.kind = .ASN1_CERTIFICATE_AND_PRIVATE_KEY;
+    key.key.direct.certificate_path = certificate;
+    key.key.direct.private_key_path = private_key;
+
+    if Build_Files.file_exists(certificate) && Build_Files.file_exists(private_key) return true;
+
+    generated_ok, generated := android_generate_signing_key_direct(options.intermediate_path, "generated-signing-key");
+    if !generated_ok return false;
+
+    folder := Build_String.path_strip_filename(generated.direct.certificate_path);
+    moved := Build_File.file_move(generated.direct.certificate_path, certificate) && Build_File.file_move(generated.direct.private_key_path, private_key);
+
+    free(generated.direct.certificate_path);
+    free(generated.direct.private_key_path);
+    Build_File.delete_directory(folder);
+
+    return moved;
 }
 
 android_build_command_line :: (options: Android_Build_Options, config: Android_Project_Config) -> bool, string {
@@ -320,62 +455,40 @@ android_build_command_line :: (options: Android_Build_Options, config: Android_P
     if !android_build_package(options, config, resources, "", unsigned) return false, "";
     if Build_Files.file_exists(aligned) && !Build_File.file_delete(aligned) return false, "";
     if !android_build_process(string.[align, "-f", "-p", "4", unsigned, aligned], verbose = __no_gradle_build_be_verbose) || !Build_Files.file_exists(aligned) return false, "";
-    if !android_build_sign_external(options, sdk, signer, aligned, signed) return false, "";
+    if !android_build_sign_external(options, signer, aligned, signed) return false, "";
 
     return android_build_output(options, signed);
 }
 
-android_build_sign_external :: (options: Android_Build_Options, sdk: string, signer: string, aligned: string, signed: string) -> bool {
-    key := options.custom_signing_key;
-    owned_key_path: string;
+android_build_sign_external :: (options: Android_Build_Options, signer: string, aligned: string, signed: string) -> bool {
+    key: Android_Build_Key;
 
-    defer free(owned_key_path);
+    defer android_build_key_free(*key);
 
-    if options.signing_key_source == .SDK_DEFAULT_DEBUG {
-        Build_System :: #import "System";
-        home, found_home := Build_System.get_home_directory();
-
-        if found_home owned_key_path = Build_String.path_join(home, ".android/debug.keystore");
-
-        if owned_key_path.count == 0 || !Build_Files.file_exists(owned_key_path) {
-            free(owned_key_path);
-            owned_key_path = Build_String.path_join(sdk, "debug.keystore");
-        }
-
-        key.kind = .JKS;
-        key.keystore_path = owned_key_path;
-        key.alias = "androiddebugkey";
-        key.password = "android";
-    } else if options.signing_key_source == .AUTO_GENERATE {
-        owned_key_path = Build_String.path_join(options.intermediate_path, "generated-signing-key.jks");
-        key.kind = .JKS;
-        key.keystore_path = owned_key_path;
-        key.alias = "jaiiskewl";
-        key.password = "password";
-
-        if !Build_Files.file_exists(owned_key_path) {
-            tool: string = "keytool";
-            owned_tool: string;
-
-            if options.java_bin_path.count > 0 {
-                #if OS == .WINDOWS owned_tool = Build_String.path_join(options.java_bin_path, "keytool.exe");
-                else owned_tool = Build_String.path_join(options.java_bin_path, "keytool");
-                tool = owned_tool;
-            }
-
-            defer free(owned_tool);
-            if !android_build_process(string.[tool, "-genkeypair", "-noprompt", "-storetype", "JKS", "-keystore", key.keystore_path,
-                "-alias", key.alias, "-storepass", key.password, "-keypass", key.password,
-                "-keyalg", "EC", "-groupname", "secp256r1", "-dname", "CN=Jai Android,O=Jai,C=US", "-validity", "10000"],
-                verbose = __no_gradle_build_be_verbose) || !Build_Files.file_exists(owned_key_path) return false;
-        }
-    }
-
+    if !android_build_signing_key(options, *key) return false;
     if Build_Files.file_exists(signed) && !Build_File.file_delete(signed) return false;
 
-    arguments: [..] string;
+    if key.key.kind == .JKS {
+        if !Build_Files.file_exists(key.key.jks.keystore_path) return false;
+    } else if !Build_Files.file_exists(key.key.direct.private_key_path) || !Build_Files.file_exists(key.key.direct.certificate_path) return false;
+
+    arguments := android_build_signer_arguments(signer, key.key, aligned, signed);
 
     defer array_free(arguments);
+    result, output, errors, timed_out := android_run_with_password(arguments, ifx key.key.kind == .JKS then key.key.jks.password else "", verbose = __no_gradle_build_be_verbose);
+
+    defer free(output);
+    defer free(errors);
+    if result.type != .EXITED || result.exit_code != 0 || timed_out || !Build_Files.file_exists(signed) return false;
+
+    #if OS == .WINDOWS return android_build_process(string.["cmd.exe", "/c", signer, "verify", signed], verbose = __no_gradle_build_be_verbose);
+    else return android_build_process(string.[signer, "verify", signed], verbose = __no_gradle_build_be_verbose);
+}
+
+// Returns the `apksigner sign` command line for `key`. A keystore password is named as
+// `env:<ANDROID_KEYSTORE_PASSWORD_VARIABLE>` rather than written out; see [android_run_with_password].
+android_build_signer_arguments :: (signer: string, key: Android_Signing_Key, aligned: string, signed: string) -> [..] string {
+    arguments: [..] string;
 
     #if OS == .WINDOWS {
         array_add(*arguments, "cmd.exe");
@@ -386,30 +499,14 @@ android_build_sign_external :: (options: Android_Build_Options, sdk: string, sig
     array_add(*arguments, "sign");
 
     if key.kind == .JKS {
-        if !Build_Files.file_exists(key.keystore_path) return false;
+        password := tprint("env:%", ANDROID_KEYSTORE_PASSWORD_VARIABLE);
 
-        array_add(*arguments, "--ks");
-        array_add(*arguments, key.keystore_path);
-        array_add(*arguments, "--ks-key-alias");
-        array_add(*arguments, key.alias);
-        array_add(*arguments, "--ks-pass");
-        array_add(*arguments, tprint("pass:%", key.password));
-        array_add(*arguments, "--key-pass");
-        array_add(*arguments, tprint("pass:%", key.password));
+        for word: string.["--ks", key.jks.keystore_path, "--ks-key-alias", key.jks.alias, "--ks-pass", password, "--key-pass", password] array_add(*arguments, word);
     } else {
-        if !Build_Files.file_exists(key.direct.private_key_path) || !Build_Files.file_exists(key.direct.certificate_path) return false;
-
-        array_add(*arguments, "--key");
-        array_add(*arguments, key.direct.private_key_path);
-        array_add(*arguments, "--cert");
-        array_add(*arguments, key.direct.certificate_path);
+        for word: string.["--key", key.direct.private_key_path, "--cert", key.direct.certificate_path] array_add(*arguments, word);
     }
 
-    array_add(*arguments, "--out");
-    array_add(*arguments, signed);
-    array_add(*arguments, aligned);
-    if !android_build_process(arguments, verbose = __no_gradle_build_be_verbose) || !Build_Files.file_exists(signed) return false;
+    for word: string.["--out", signed, aligned] array_add(*arguments, word);
 
-    #if OS == .WINDOWS return android_build_process(string.["cmd.exe", "/c", signer, "verify", signed], verbose = __no_gradle_build_be_verbose);
-    else return android_build_process(string.[signer, "verify", signed], verbose = __no_gradle_build_be_verbose);
+    return arguments;
 }

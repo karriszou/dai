@@ -163,38 +163,25 @@ zip_local :: (a: *Archive, e: *Archive_Entry, flags: u16, name: [] u8, central: 
 
 zip_name :: (bytes: [] u8, utf8: bool) -> string, bool {
     if utf8 {
-        if !valid_utf8(bytes) return "", false;
+        if !Utf8.is_valid(bytes) return "", false;
         return copy_string(cast(string) bytes), true;
     }
 
     out: [..] u8;
 
     for bytes {
-        if it < 128 array_add(*out, it);
-        else {
-            c := CP437[it - 128];
-            if c < 2048 array_add(*out, cast(u8) (0xc0 | (c >> 6)));
-            else {
-                array_add(*out, cast(u8) (0xe0 | (c >> 12)));
-                array_add(*out, cast(u8) (0x80 | ((c >> 6) & 63)));
-            }
-
-            array_add(*out, cast(u8) (0x80 | (c & 63)));
+        if it < 128 {
+            array_add(*out, it);
+            continue;
         }
+
+        encoded: [4] u8;
+        size := Utf8.encode(CP437[it - 128], encoded.data);
+
+        for 0..size - 1 array_add(*out, encoded[it]);
     }
 
     return .{ out.count, out.data }, true;
-}
-
-valid_utf8 :: (b: [] u8) -> bool {
-    i: s64;
-    while i < b.count {
-        _, n, status := Unicode.character_utf8_to_utf32(b.data + i, b.count - i, true);
-        if status != .CONVERSION_OK return false;
-        i += n;
-    }
-
-    return true;
 }
 
 CP437 :: u16.[

@@ -10,6 +10,7 @@ their path, so the import says the code is jaic-only:
 | --- | --- |
 | `#import "Extensions/Time";` | Civil time, exact instants, TZif zones and calendar-aware spans ([docs](../../docs/extensions/time.md)) |
 | `#import "Extensions/Archive";` | ZIP/ZIP64 and TAR codecs with bounded decoding and safe extraction ([docs](../../docs/extensions/archive.md)) |
+| `#import "Extensions/Build_Profile";` | The build profile a build was started with, and `apply_build_profile` for the workspace a metaprogram builds the program in ([docs](../../docs/extensions/build-profile.md)) |
 | `#import "Extensions/Long_Double";` | C's `long double` in the target's format, for C functions that take or return one |
 | `#import "Extensions/Args";` | A typed command-line parser generated at compile time (clap-style: notes, subcommands, help, completions) |
 | `#import "Extensions/Regex";` | Regular expressions like Rust's `regex` crate: Unicode, linear time, and patterns compiled at compile time with typed groups |
@@ -22,7 +23,13 @@ their path, so the import says the code is jaic-only:
 | `#import "Extensions/WebSocket";` | RFC 6455 framing, permessage-deflate and Http upgrades on Io fibers ([docs](../../docs/extensions/websocket.md)) |
 | `#import "Extensions/Http";` | HTTP/1.1: a strict sans-IO codec (builds for wasm), plus on fibers a router-based server whose handlers declare typed extractors checked against the route at compile time, and a client with a connection pool, both over TLS for HTTPS |
 | `#import "Extensions/SIMD";` | Portable fixed-width vectors (`u8x16`, `f32x4`, ...) with masks, shuffles and table lookups, the same on every target |
+| `#import "Extensions/Utf8";` | Strict UTF-8 decode, encode and validation without allocating |
 | `#import "Extensions/Byte_Search";` | Vectorized byte and substring search (`memchr`/`memmem`), linear time |
+| `#import "Extensions/Mimalloc";` | mimalloc as a `context.allocator`, with heaps freed in one call ([docs](../../docs/extensions/mimalloc.md)) |
+| `#import "Extensions/Tlsf";` | A constant-time two-level segregated fit allocator over memory you provide ([docs](../../docs/extensions/tlsf.md)) |
+| `#import "Extensions/Frame_Arena";` | Fixed-capacity per-frame arenas, including a double-frame pair ([docs](../../docs/extensions/frame-arena.md)) |
+| `#import "Extensions/Stack_Allocator";` | A last-in, first-out allocator with `mark` and `rewind` ([docs](../../docs/extensions/stack-allocator.md)) |
+| `#import "Extensions/Simple_Package";` | `free_package`, which releases a `Simple_Package` `Load_Package` after `init_from_file` or `load_table_of_contents_only` ([docs](../../docs/extensions/simple-package.md)) |
 | `#import "Extensions/Hash_Map";` | An opt-in hash map that stores each key once and probes sixteen slots per step (`Map.insert`, `find`, `get`, `entry`, `delete`) |
 | `#import "Extensions/Jai_Format";` | The Jai source formatter behind `jaifmt` (text in, text out) |
 | `#import "Extensions/Web";` | Compile-time HTML components, reusable page buffers, concurrent static-site writing and internal-link checks |

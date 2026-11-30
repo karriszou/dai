@@ -63,16 +63,6 @@ failure :: ($T: Type, text: string) -> Json_Error {
     return error;
 }
 
-contains :: (haystack: string, needle: string) -> bool {
-    if needle.count == 0 return true;
-
-    for 0..haystack.count - needle.count {
-        if slice(haystack, it, needle.count) == needle return true;
-    }
-
-    return false;
-}
-
 top_level :: () {
     circle := variant(Shape, Circle.{ 3 });
 
@@ -334,8 +324,8 @@ nesting :: () {
     group := tree.group;
 
     check(group.items.count == 2, "the group has two items");
-    check(group.items[0].leaf.name == "a", "the first item is a leaf");
-    check(group.items[1].s64_ == 5, "the second item is a count");
+    check(group.items[0].which == .LEAF && group.items[0].leaf.name == "a", "the first item is a leaf");
+    check(group.items[1].which == .S64 && group.items[1].s64_ == 5, "the second item is a count");
     check(encode(tree) == text, "the tree round trips");
 
     free_json(*tree);
@@ -345,7 +335,7 @@ nesting :: () {
     // A variant as the case of another.
     nested := decode(Tree, "{\"leaf_or_count\":{\"s64\":9}}");
 
-    check(nested.which == .LEAF_OR_COUNT && nested.leaf_or_count.s64_ == 9, "a variant inside a variant");
+    check(nested.which == .LEAF_OR_COUNT && nested.leaf_or_count.which == .S64 && nested.leaf_or_count.s64_ == 9, "a variant inside a variant");
 
     free_json(*nested);
 }
@@ -518,7 +508,7 @@ freeing :: () {
 
     owner := decode(Owner, "{\"text\":\"owned\",\"list\":{\"list\":[\"a\",\"b\"]},\"shape\":{\"empty\":{}}}");
 
-    check(owner.text.string_ == "owned" && owner.list.list.count == 2, "decoded");
+    check(owner.text.which == .STRING && owner.text.string_ == "owned" && owner.list.which == .LIST && owner.list.list.count == 2, "decoded");
 
     free_json(*owner);
 

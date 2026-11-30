@@ -15,6 +15,8 @@
 // On Windows there is no pipe: a helper posts a `KEY_WAKE` packet to the scheduler's completion
 // port, which `iocp_wait` turns into `wake_collect`, and `write_fd` holds that port.
 
+#scope_module
+
 Thread :: #import "Thread";
 
 // Helper threads at least one lookup needs, and the most a scheduler starts. A helper stays busy
@@ -490,11 +492,11 @@ helper_main :: (thread: *Thread.Thread) -> s64 {
     }
 } else {
     address_info :: (host: *u8, hints: *Addrinfo, found: **Addrinfo) -> s32 {
-        return win_get_address_info(host, null, hints, found);
+        return Winsock.getaddrinfo(host, null, cast(*Winsock.ADDRINFOA) hints, cast(**Winsock.addrinfo) found);
     }
 
     free_address_info :: (found: *Addrinfo) {
-        win_free_address_info(found);
+        Winsock.freeaddrinfo(cast(*Winsock.addrinfo) found);
     }
 }
 
@@ -544,6 +546,8 @@ Io_Statistics :: struct {
     resolver_helpers: s64; // helper threads started for them
 }
 
+// Returns the counters of the current scheduler, or all zeros before its first name lookup. Must be
+// called inside `io_run`.
 io_statistics :: () -> Io_Statistics {
     statistics: Io_Statistics;
 
